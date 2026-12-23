@@ -1,6 +1,7 @@
 mod registers;
 mod schematic;
 mod waveform;
+mod wizard;
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -21,6 +22,7 @@ use crate::model::{
 };
 use crate::point_config::CommonConfig;
 use crate::poller::{PollerCmd, PollerEvent, list_serial_ports, spawn_poller};
+use crate::wizard::WizardProfile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
@@ -49,6 +51,18 @@ pub enum EditField {
     CfgSpan(usize),
     /// 波形时间轴窗口拍数（可直接输入任意正整数，不限制预设）
     WaveWindow,
+    /// 配置引导：第 N 路名称 / 规模 / 寄存器地址
+    WizLaneName(usize),
+    WizChamberCount(usize),
+    WizValveCount(usize),
+    WizPoppetOnAddr(usize),
+    WizPoppetOffAddr(usize),
+    WizPoppetOpenAddr(usize),
+    WizPoppetCloseAddr(usize),
+    WizMismatchMs(usize),
+    WizChamberAddr(usize),
+    WizPulseAddr(usize),
+    WizAnalogAddr(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +176,13 @@ pub struct PulseScopeApp {
     pub right_tab: RightTab,
     pub log_scroll_handle: ScrollHandle,
     pub show_conn_modal: bool,
+    // 方案 B 三步紧凑引导配置弹窗状态与通用点表地址字典
+    pub show_wizard_modal: bool,
+    pub wizard_step: usize,
+    pub wizard_lane_idx: usize,
+    pub wizard_profile: WizardProfile,
+    pub wizard_error: Option<String>,
+    pub point_dict: Option<BmsPointTable>,
     // 点表页内切换：false = Excel 点位，true = 公共配置（不弹窗，均在诊断抽屉内）
     pub pt_common_mode: bool,
     // 导入配置与手动配置共用的公共配置项
@@ -291,6 +312,12 @@ impl PulseScopeApp {
             right_tab: RightTab::Registers,
             log_scroll_handle: ScrollHandle::new(),
             show_conn_modal: false,
+            show_wizard_modal: false,
+            wizard_step: 0,
+            wizard_lane_idx: 0,
+            wizard_profile: WizardProfile::default_single(),
+            wizard_error: None,
+            point_dict: None,
             pt_common_mode: false,
             manual_config: CommonConfig::defaults(),
             config_error: None,
@@ -378,6 +405,8 @@ impl PulseScopeApp {
                     self.wave_window_input = self.wave_window.to_string();
                 }
                 self.editing_field = None;
+            } else if self.show_wizard_modal {
+                self.show_wizard_modal = false;
             } else if self.show_conn_modal {
                 self.show_conn_modal = false;
             } else if self.show_drawer {
@@ -412,6 +441,11 @@ impl PulseScopeApp {
                     cx.notify();
                     return;
                 }
+                if self.show_wizard_modal {
+                    self.editing_field = None;
+                    cx.notify();
+                    return;
+                }
                 let in_drawer_cfg = self.show_drawer
                     && self.right_tab == RightTab::PointTable
                     && self.pt_common_mode;
@@ -425,9 +459,13 @@ impl PulseScopeApp {
                 return;
             }
             "backspace" => {
-                self.field_mut(field).pop();
+                if let Some(target) = self.field_mut(field) {
+                    target.pop();
+                }
                 if field == EditField::WaveWindow {
                     self.apply_wave_window_input();
+                } else {
+                    self.wizard_error = None;
                 }
                 cx.notify();
                 return;
@@ -435,8 +473,9 @@ impl PulseScopeApp {
             _ => {}
         }
         if let Some(ch_str) = ev.keystroke.key_char.as_deref() {
+            let is_lane_name = matches!(field, EditField::WizLaneName(_));
             for c in ch_str.chars() {
-                if !c.is_ascii() || c.is_ascii_control() {
+                if c.is_control() || (!is_lane_name && !c.is_ascii()) {
                     continue;
                 }
                 let allowed = match field {
@@ -456,13 +495,25 @@ impl PulseScopeApp {
                     EditField::TcpPort
                     | EditField::SlaveId
                     | EditField::PollMs
-                    | EditField::TimeoutMs => c.is_ascii_digit(),
+                    | EditField::TimeoutMs
+                    | EditField::WizChamberCount(_)
+                    | EditField::WizValveCount(_)
+                    | EditField::WizMismatchMs(_) => c.is_ascii_digit(),
+                    EditField::WizPoppetOnAddr(_)
+                    | EditField::WizPoppetOffAddr(_)
+                    | EditField::WizPoppetOpenAddr(_)
+                    | EditField::WizPoppetCloseAddr(_)
+                    | EditField::WizChamberAddr(_)
+                    | EditField::WizPulseAddr(_)
+                    | EditField::WizAnalogAddr(_) => c.is_ascii_digit() || c == ':' || c == '.',
+                    EditField::WizLaneName(_) => !c.is_control(),
                 };
                 if allowed {
                     let max_len = if field == EditField::WaveWindow { 9 } else { 48 };
-                    let target = self.field_mut(field);
-                    if target.len() < max_len {
-                        target.push(c);
+                    if let Some(target) = self.field_mut(field) {
+                        if target.len() < max_len {
+                            target.push(c);
+                        }
                     }
                 }
             }
@@ -470,6 +521,7 @@ impl PulseScopeApp {
                 self.apply_wave_window_input();
             } else {
                 self.config_error = None;
+                self.wizard_error = None;
             }
             cx.notify();
         }
@@ -505,35 +557,61 @@ impl PulseScopeApp {
         }
     }
 
-    fn field_mut(&mut self, field: EditField) -> &mut String {
+    fn field_mut(&mut self, field: EditField) -> Option<&mut String> {
         match field {
-            EditField::TcpHost => &mut self.tcp_host,
-            EditField::TcpPort => &mut self.tcp_port_str,
-            EditField::RtuPort => &mut self.rtu_port,
-            EditField::SlaveId => &mut self.slave_id_str,
-            EditField::PollMs => &mut self.poll_ms_str,
-            EditField::TimeoutMs => &mut self.timeout_ms_str,
-            EditField::CfgAddr(i) => &mut self.manual_config.entries[i].addr,
-            EditField::CfgSpan(i) => &mut self.manual_config.entries[i].span,
-            EditField::WaveWindow => &mut self.wave_window_input,
+            EditField::TcpHost => Some(&mut self.tcp_host),
+            EditField::TcpPort => Some(&mut self.tcp_port_str),
+            EditField::RtuPort => Some(&mut self.rtu_port),
+            EditField::SlaveId => Some(&mut self.slave_id_str),
+            EditField::PollMs => Some(&mut self.poll_ms_str),
+            EditField::TimeoutMs => Some(&mut self.timeout_ms_str),
+            EditField::CfgAddr(i) => self.manual_config.entries.get_mut(i).map(|e| &mut e.addr),
+            EditField::CfgSpan(i) => self.manual_config.entries.get_mut(i).map(|e| &mut e.span),
+            EditField::WaveWindow => Some(&mut self.wave_window_input),
+            EditField::WizLaneName(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.name),
+            EditField::WizChamberCount(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.chamber_count),
+            EditField::WizValveCount(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.valve_count),
+            EditField::WizPoppetOnAddr(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.poppet_on_addr),
+            EditField::WizPoppetOffAddr(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.poppet_off_addr),
+            EditField::WizPoppetOpenAddr(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.poppet_open_addr),
+            EditField::WizPoppetCloseAddr(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.poppet_close_addr),
+            EditField::WizMismatchMs(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.mismatch_timeout_ms),
+            EditField::WizChamberAddr(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.chamber_addr),
+            EditField::WizPulseAddr(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.pulse_addr),
+            EditField::WizAnalogAddr(i) => self.wizard_profile.analogs.get_mut(i).map(|a| &mut a.addr),
         }
     }
 
-    fn field_value(&self, field: EditField) -> &str {
+    pub(crate) fn field_value(&self, field: EditField) -> Option<&str> {
         match field {
-            EditField::TcpHost => &self.tcp_host,
-            EditField::TcpPort => &self.tcp_port_str,
-            EditField::RtuPort => &self.rtu_port,
-            EditField::SlaveId => &self.slave_id_str,
-            EditField::PollMs => &self.poll_ms_str,
-            EditField::TimeoutMs => &self.timeout_ms_str,
-            EditField::CfgAddr(i) => &self.manual_config.entries[i].addr,
-            EditField::CfgSpan(i) => &self.manual_config.entries[i].span,
-            EditField::WaveWindow => &self.wave_window_input,
+            EditField::TcpHost => Some(&self.tcp_host),
+            EditField::TcpPort => Some(&self.tcp_port_str),
+            EditField::RtuPort => Some(&self.rtu_port),
+            EditField::SlaveId => Some(&self.slave_id_str),
+            EditField::PollMs => Some(&self.poll_ms_str),
+            EditField::TimeoutMs => Some(&self.timeout_ms_str),
+            EditField::CfgAddr(i) => self.manual_config.entries.get(i).map(|e| e.addr.as_str()),
+            EditField::CfgSpan(i) => self.manual_config.entries.get(i).map(|e| e.span.as_str()),
+            EditField::WaveWindow => Some(&self.wave_window_input),
+            EditField::WizLaneName(i) => self.wizard_profile.lanes.get(i).map(|l| l.name.as_str()),
+            EditField::WizChamberCount(i) => self.wizard_profile.lanes.get(i).map(|l| l.chamber_count.as_str()),
+            EditField::WizValveCount(i) => self.wizard_profile.lanes.get(i).map(|l| l.valve_count.as_str()),
+            EditField::WizPoppetOnAddr(i) => self.wizard_profile.lanes.get(i).map(|l| l.poppet_on_addr.as_str()),
+            EditField::WizPoppetOffAddr(i) => self.wizard_profile.lanes.get(i).map(|l| l.poppet_off_addr.as_str()),
+            EditField::WizPoppetOpenAddr(i) => self.wizard_profile.lanes.get(i).map(|l| l.poppet_open_addr.as_str()),
+            EditField::WizPoppetCloseAddr(i) => self.wizard_profile.lanes.get(i).map(|l| l.poppet_close_addr.as_str()),
+            EditField::WizMismatchMs(i) => self.wizard_profile.lanes.get(i).map(|l| l.mismatch_timeout_ms.as_str()),
+            EditField::WizChamberAddr(i) => self.wizard_profile.lanes.get(i).map(|l| l.chamber_addr.as_str()),
+            EditField::WizPulseAddr(i) => self.wizard_profile.lanes.get(i).map(|l| l.pulse_addr.as_str()),
+            EditField::WizAnalogAddr(i) => self.wizard_profile.analogs.get(i).map(|a| a.addr.as_str()),
         }
     }
 
     pub fn apply_table(&mut self, mut next_table: BmsPointTable, cx: &mut Context<Self>) {
+        // 保存为通用点表地址字典，供配置引导按需预填候选地址（不决定在线/离线模式）
+        if !next_table.is_empty() {
+            self.point_dict = Some(next_table.clone());
+        }
         // 默认全部启用：导入后立即按全部分组生成监控视图，
         // 现场不用的分组由用户到诊断抽屉「点表」中关闭。
         next_table.reset_selection(true);
@@ -589,6 +667,129 @@ impl PulseScopeApp {
         self.config_error = None;
         self.editing_field = None;
         cx.notify();
+    }
+
+    pub fn open_wizard(&mut self, cx: &mut Context<Self>) {
+        self.show_wizard_modal = true;
+        self.show_conn_modal = false;
+        self.editing_field = None;
+        self.wizard_error = None;
+        cx.notify();
+    }
+
+    pub fn prefill_wizard_from_dict(&mut self, cx: &mut Context<Self>) {
+        let dict = self
+            .point_dict
+            .clone()
+            .or_else(|| (!self.table.is_empty()).then(|| self.table.clone()));
+        if let Some(dict) = dict {
+            self.wizard_profile.prefill_from_dictionary(&dict);
+            self.wizard_error = None;
+            self.status_line = format!(
+                "已从点表字典「{}」预填候选地址（保持当前离线/在线模式不变）",
+                dict.source_name
+            );
+        } else {
+            self.wizard_error = Some("尚未加载点表字典，请先导入 Excel 点表".into());
+        }
+        cx.notify();
+    }
+
+    pub fn import_excel_for_wizard(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Excel 点位表", &["xlsx", "xls"])
+            .pick_file()
+        {
+            match load_bms_excel(&path) {
+                Ok(dict) => {
+                    let name = dict.source_name.clone();
+                    self.wizard_profile.prefill_from_dictionary(&dict);
+                    self.point_dict = Some(dict);
+                    self.wizard_error = None;
+                    self.status_line = format!("已载入点表字典「{}」并预填候选地址", name);
+                }
+                Err(err) => {
+                    self.wizard_error = Some(format!("点表字典读取失败: {}", err));
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn apply_wizard_profile(&mut self, cx: &mut Context<Self>) {
+        self.editing_field = None;
+        let dict_ref = self
+            .point_dict
+            .as_ref()
+            .or_else(|| (!self.table.is_empty()).then_some(&self.table));
+        match self.wizard_profile.to_point_table(dict_ref) {
+            Ok((next_table, timeout_ms)) => {
+                self.history.mismatch_timeout_ms = timeout_ms;
+                let status = format!(
+                    "已应用{} ({} 点 · {} 路独立监控 · 动作/限位宽限 {}ms)",
+                    next_table.source_name,
+                    next_table.effective_rows.len(),
+                    next_table.group_options.len(),
+                    timeout_ms
+                );
+                let wire = next_table.clone();
+                self.apply_table_local(next_table, status, true);
+                self.show_wizard_modal = false;
+                self.wizard_error = None;
+                self.ai_bridge
+                    .update(&self.source, self.conn_state, &self.table, &self.history);
+                let _ = self.cmd_tx.send(PollerCmd::SetTable(wire));
+                cx.notify();
+            }
+            Err(err) => {
+                self.wizard_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn save_wizard_json(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name("pulsescope_profile.json")
+            .add_filter("PulseScope 配置方案", &["json"])
+            .save_file()
+        {
+            let json = self.wizard_profile.to_json();
+            match std::fs::write(&path, json) {
+                Ok(()) => {
+                    self.wizard_error = None;
+                    self.status_line = format!("已保存引导配置方案: {}", path.display());
+                }
+                Err(err) => {
+                    self.wizard_error = Some(format!("保存方案失败: {}", err));
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn load_wizard_json(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PulseScope 配置方案", &["json"])
+            .pick_file()
+        {
+            match std::fs::read_to_string(&path)
+                .map_err(|e| anyhow::anyhow!(e))
+                .and_then(|s| WizardProfile::from_json(&s))
+            {
+                Ok(profile) => {
+                    self.wizard_profile = profile;
+                    self.wizard_lane_idx = 0;
+                    self.editing_field = None;
+                    self.wizard_error = None;
+                    self.status_line = format!("已载入引导配置方案: {}", path.display());
+                }
+                Err(err) => {
+                    self.wizard_error = Some(format!("载入方案失败: {}", err));
+                }
+            }
+            cx.notify();
+        }
     }
 
     pub fn import_excel(&mut self, cx: &mut Context<Self>) {
@@ -838,7 +1039,7 @@ impl PulseScopeApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.editing_field == Some(field);
-        let val = self.field_value(field).to_string();
+        let val = self.field_value(field).unwrap_or("").to_string();
         let display = if active { format!("{}|", val) } else { val };
 
         div()
@@ -1279,12 +1480,31 @@ impl Render for PulseScopeApp {
                     .gap_1p5()
                     .child(
                         dark_btn(
+                            "top-wizard-btn",
+                            "配置引导",
+                            if self.show_wizard_modal { BtnStyle::Primary } else { BtnStyle::Normal },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.show_wizard_modal {
+                                this.show_wizard_modal = false;
+                                this.editing_field = None;
+                                cx.notify();
+                            } else {
+                                this.open_wizard(cx);
+                            }
+                        })),
+                    )
+                    .child(
+                        dark_btn(
                             "top-conn-cfg",
                             "连接配置",
                             if self.show_conn_modal { BtnStyle::Primary } else { BtnStyle::Normal },
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_conn_modal = !this.show_conn_modal;
+                            if this.show_conn_modal {
+                                this.show_wizard_modal = false;
+                            }
                             cx.notify();
                         })),
                     )
@@ -1363,7 +1583,7 @@ impl Render for PulseScopeApp {
             .child(schematic::render_schematic(
                 active_frame.as_ref(),
                 &self.table,
-                &self.history.timing,
+                &self.history,
                 &self.status_line,
                 is_active,
                 cx,
@@ -1425,6 +1645,10 @@ impl Render for PulseScopeApp {
 
         if self.show_conn_modal {
             root = root.child(self.render_conn_modal(cx));
+        }
+
+        if self.show_wizard_modal {
+            root = root.child(wizard::render_wizard_modal(self, active_frame.as_ref(), cx));
         }
 
         root

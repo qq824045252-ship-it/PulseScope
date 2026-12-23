@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use gpui_kit::base::StyledExt;
 use gpui_kit::*;
 
-use crate::history::{TimingStats, fmt_duration_ms};
+use crate::history::{HistoryRing, TimingStats, fmt_duration_ms};
 use crate::model::{BitBinding, BmsPointTable, DecodedFrame, PoppetState};
 use crate::ui::{BtnStyle, PulseScopeApp, dark_btn};
 
@@ -296,7 +296,13 @@ pub fn render_empty_schematic(
     }
     buttons = buttons
         .child(
-            dark_btn("empty-config", "手动配置公共点位", BtnStyle::Primary)
+            dark_btn("empty-wizard", "启动配置引导", BtnStyle::Primary)
+                .px_4()
+                .py_1p5()
+                .on_click(cx.listener(|this, _, _, cx| this.open_wizard(cx))),
+        )
+        .child(
+            dark_btn("empty-config", "手动配置公共点位", BtnStyle::Normal)
                 .px_4()
                 .py_1p5()
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -438,6 +444,10 @@ fn render_point_table_guide(
     }
     actions = actions
         .child(
+            dark_btn("onb-wizard", "启动配置引导", BtnStyle::Primary)
+                .on_click(cx.listener(|this, _, _, cx| this.open_wizard(cx))),
+        )
+        .child(
             dark_btn(
                 "onb-open-pt",
                 if any_enabled {
@@ -562,11 +572,12 @@ fn render_default_enabled_banner(
 pub fn render_schematic(
     frame: Option<&DecodedFrame>,
     table: &BmsPointTable,
-    timing: &TimingStats,
+    history: &HistoryRing,
     status_line: &str,
     connected: bool,
     cx: &mut Context<PulseScopeApp>,
 ) -> AnyElement {
+    let timing = &history.timing;
     let Some(frame) = frame else {
         return render_empty_schematic(status_line, connected, cx).into_any_element();
     };
@@ -688,15 +699,48 @@ pub fn render_schematic(
         scroll_body = scroll_body.child(render_point_table_guide(table, connected, cx));
     }
 
-    for group in &frame.groups {
+    let multi_group = frame.groups.len() > 1;
+    for (gi, group) in frame.groups.iter().enumerate() {
         let mut g_box = div().flex().flex_col().flex_shrink_0().gap_1p5();
+        let group_timing_badge = if multi_group && !frame.is_preview {
+            history.timing_for_group(gi).map(|gt| {
+                let pw = fmt_duration_ms(gt.last_pulse_width_ms);
+                let pi = fmt_duration_ms(gt.pulse_interval_ms);
+                let cc = fmt_duration_ms(gt.chamber_cycle_ms);
+                format!("本路时序 · 脉宽 {} · 间隔 {} · 箱周期 {}", pw, pi, cc)
+            })
+        } else {
+            None
+        };
         g_box = g_box.child(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .child(div().text_xs().font_semibold().child(group.name.clone()))
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().font_semibold().child(group.name.clone()))
+                        .children(group_timing_badge.map(|badge| {
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(0x0b1221))
+                                .border_1()
+                                .border_color(rgb(0x1e2d4a))
+                                .text_xs()
+                                .text_color(rgb(0x7dd3fc))
+                                .child(badge)
+                        })),
+                )
                 .child(
                     div()
                         .text_xs()
