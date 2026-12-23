@@ -205,6 +205,17 @@ impl PulseSignalKind {
     }
 }
 
+/// 可按单点覆写寄存器号的位图信号槽位类型（用于点表抽屉逐点手写/改号）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PointSlotKind {
+    PoppetOn,
+    PoppetOff,
+    PoppetOpen,
+    PoppetClose,
+    Chamber,
+    Pulse,
+}
+
 /// 单路清灰配置（单路 = 1 项，双路 = 2 项，多路 = 3..8 项）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WizardLaneConfig {
@@ -227,6 +238,13 @@ pub struct WizardLaneConfig {
     // 共用：脉冲阀
     pub pulse_kind: PulseSignalKind,
     pub pulse_addr: String,
+    // 逐点手动覆写（1-based 编号 → 如 "40025:0"），支持不导入通用表时手写任意非连续寄存器号
+    pub poppet_on_overrides: BTreeMap<u16, String>,
+    pub poppet_off_overrides: BTreeMap<u16, String>,
+    pub poppet_open_overrides: BTreeMap<u16, String>,
+    pub poppet_close_overrides: BTreeMap<u16, String>,
+    pub chamber_overrides: BTreeMap<u16, String>,
+    pub pulse_overrides: BTreeMap<u16, String>,
 }
 
 impl WizardLaneConfig {
@@ -253,7 +271,78 @@ impl WizardLaneConfig {
             chamber_addr: String::new(),
             pulse_kind,
             pulse_addr: String::new(),
+            poppet_on_overrides: BTreeMap::new(),
+            poppet_off_overrides: BTreeMap::new(),
+            poppet_open_overrides: BTreeMap::new(),
+            poppet_close_overrides: BTreeMap::new(),
+            chamber_overrides: BTreeMap::new(),
+            pulse_overrides: BTreeMap::new(),
         }
+    }
+
+    pub fn overrides_for(&self, kind: PointSlotKind) -> &BTreeMap<u16, String> {
+        match kind {
+            PointSlotKind::PoppetOn => &self.poppet_on_overrides,
+            PointSlotKind::PoppetOff => &self.poppet_off_overrides,
+            PointSlotKind::PoppetOpen => &self.poppet_open_overrides,
+            PointSlotKind::PoppetClose => &self.poppet_close_overrides,
+            PointSlotKind::Chamber => &self.chamber_overrides,
+            PointSlotKind::Pulse => &self.pulse_overrides,
+        }
+    }
+
+    pub fn overrides_for_mut(&mut self, kind: PointSlotKind) -> &mut BTreeMap<u16, String> {
+        match kind {
+            PointSlotKind::PoppetOn => &mut self.poppet_on_overrides,
+            PointSlotKind::PoppetOff => &mut self.poppet_off_overrides,
+            PointSlotKind::PoppetOpen => &mut self.poppet_open_overrides,
+            PointSlotKind::PoppetClose => &mut self.poppet_close_overrides,
+            PointSlotKind::Chamber => &mut self.chamber_overrides,
+            PointSlotKind::Pulse => &mut self.pulse_overrides,
+        }
+    }
+
+    pub fn start_addr_for(&self, kind: PointSlotKind) -> &str {
+        match kind {
+            PointSlotKind::PoppetOn => &self.poppet_on_addr,
+            PointSlotKind::PoppetOff => &self.poppet_off_addr,
+            PointSlotKind::PoppetOpen => &self.poppet_open_addr,
+            PointSlotKind::PoppetClose => &self.poppet_close_addr,
+            PointSlotKind::Chamber => &self.chamber_addr,
+            PointSlotKind::Pulse => &self.pulse_addr,
+        }
+    }
+
+    /// 计算第 `idx_1based` 个位图点位的有效寄存器地址：优先单点手写覆写，其次按起始地址顺排。
+    pub fn effective_point_addr(&self, kind: PointSlotKind, idx_1based: u16) -> String {
+        if let Some(ov) = self.overrides_for(kind).get(&idx_1based) {
+            if !ov.trim().is_empty() {
+                return ov.clone();
+            }
+        }
+        let start = self.start_addr_for(kind).trim();
+        if let Some((base, bit)) = parse_address_cell(start) {
+            if base >= 40001 && idx_1based >= 1 {
+                let (addr, b) = bitmap_at(base, bit.unwrap_or(0), idx_1based - 1);
+                return format!("{}:{}", addr, b);
+            }
+        }
+        String::new()
+    }
+
+    pub fn prune_overrides(&mut self) {
+        let ch = self.chamber_count.trim().parse::<u16>().unwrap_or(64).clamp(1, 64);
+        let vl = self.valve_count.trim().parse::<u16>().unwrap_or(64).clamp(1, 64);
+        self.poppet_on_overrides.retain(|&k, _| k >= 1 && k <= ch);
+        self.poppet_off_overrides.retain(|&k, _| k >= 1 && k <= ch);
+        self.poppet_open_overrides.retain(|&k, _| k >= 1 && k <= ch);
+        self.poppet_close_overrides.retain(|&k, _| k >= 1 && k <= ch);
+        self.chamber_overrides.retain(|&k, _| k >= 1 && k <= ch);
+        let max_pulse = match self.pulse_kind {
+            PulseSignalKind::MatrixBitmap => ch.saturating_mul(vl),
+            _ => vl,
+        };
+        self.pulse_overrides.retain(|&k, _| k >= 1 && k <= max_pulse);
     }
 }
 
@@ -394,18 +483,25 @@ impl WizardProfile {
                 } => {
                     lane.mode = CleaningMode::Offline;
                     if let Some((addr, _)) = bitmap_first_addr_and_len(coil_on) {
+                        lane.poppet_on_overrides = extract_non_contiguous_overrides(&addr, coil_on);
                         lane.poppet_on_addr = addr;
                     }
                     if let Some((addr, _)) = bitmap_first_addr_and_len(coil_off) {
+                        lane.poppet_off_overrides =
+                            extract_non_contiguous_overrides(&addr, coil_off);
                         lane.poppet_off_addr = addr;
                         lane.poppet_action_kind = PoppetActionKind::DualBit;
                     } else {
                         lane.poppet_action_kind = PoppetActionKind::SingleBit;
                     }
                     if let Some((addr, _)) = bitmap_first_addr_and_len(limit_open) {
+                        lane.poppet_open_overrides =
+                            extract_non_contiguous_overrides(&addr, limit_open);
                         lane.poppet_open_addr = addr;
                     }
                     if let Some((addr, _)) = bitmap_first_addr_and_len(limit_close) {
+                        lane.poppet_close_overrides =
+                            extract_non_contiguous_overrides(&addr, limit_close);
                         lane.poppet_close_addr = addr;
                     }
                     if !limit_open.is_empty() && !limit_close.is_empty() {
@@ -428,6 +524,7 @@ impl WizardProfile {
                     } else {
                         lane.chamber_kind = ChamberSignalKind::Bitmap;
                         if let Some((addr, _)) = bitmap_first_addr_and_len(map) {
+                            lane.chamber_overrides = extract_non_contiguous_overrides(&addr, map);
                             lane.chamber_addr = addr;
                         }
                     }
@@ -441,6 +538,7 @@ impl WizardProfile {
                 PulseSource::SharedBitmap(map) => {
                     lane.pulse_kind = PulseSignalKind::SharedBitmap;
                     if let Some((addr, _)) = bitmap_first_addr_and_len(map) {
+                        lane.pulse_overrides = extract_non_contiguous_overrides(&addr, map);
                         lane.pulse_addr = addr;
                     }
                 }
@@ -556,6 +654,32 @@ impl WizardProfile {
         }
     }
 
+    /// 仅校验引导阶段定型的架构与信号类型（允许寄存器号全部留空，便于引导结束后在「点表」中手写）。
+    pub fn validate_structure(&self) -> Result<()> {
+        if self.lanes.is_empty() {
+            bail!("至少需要配置 1 路清灰通道");
+        }
+        for (idx, lane) in self.lanes.iter().enumerate() {
+            let lane_name = if lane.name.trim().is_empty() {
+                lane_default_name(idx)
+            } else {
+                lane.name.trim().to_string()
+            };
+            let _ = parse_u16_range(&lane.chamber_count, &format!("{} 箱数", lane_name), 1, 64)?;
+            let _ = parse_u16_range(&lane.valve_count, &format!("{} 阀数", lane_name), 1, 64)?;
+            if lane.mode == CleaningMode::Online
+                && lane.chamber_kind == ChamberSignalKind::None
+                && lane.pulse_kind != PulseSignalKind::MatrixBitmap
+            {
+                bail!(
+                    "{} 选择「无箱体号」时，脉冲阀必须为「独立阀位 Bool」",
+                    lane_name
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// 校验并生成可直接交由 `poller` / `decoder` / `history` 运行的 [`BmsPointTable`]，
     /// 同时返回全局默认的离线动作-限位不一致超时宽限（ms）。
     /// 每路自己的宽限保存在 `GroupSpec::mismatch_timeout_ms`，互不覆盖。
@@ -650,6 +774,7 @@ impl WizardProfile {
                 lane_total,
                 lane.pulse_kind,
                 &lane.pulse_addr,
+                &lane.pulse_overrides,
                 n_ch,
                 n_vl,
                 dict,
@@ -661,6 +786,7 @@ impl WizardProfile {
                     let coil_on = build_bitmap_from_addr(
                         &format!("{} 提升阀得电/动作", lane_name),
                         &lane.poppet_on_addr,
+                        &lane.poppet_on_overrides,
                         n_ch,
                         dict.map(|d| &d.poppet_coil_on),
                         &mut table,
@@ -671,6 +797,7 @@ impl WizardProfile {
                         PoppetActionKind::DualBit => build_bitmap_from_addr(
                             &format!("{} 提升阀失电/动作", lane_name),
                             &lane.poppet_off_addr,
+                            &lane.poppet_off_overrides,
                             n_ch,
                             dict.map(|d| &d.poppet_coil_off),
                             &mut table,
@@ -684,6 +811,7 @@ impl WizardProfile {
                             build_bitmap_from_addr(
                                 &format!("{} 提升阀关到位", lane_name),
                                 &lane.poppet_close_addr,
+                                &lane.poppet_close_overrides,
                                 n_ch,
                                 dict.map(|d| &d.poppet_limit_close),
                                 &mut table,
@@ -694,6 +822,7 @@ impl WizardProfile {
                             build_bitmap_from_addr(
                                 &format!("{} 提升阀开到位", lane_name),
                                 &lane.poppet_open_addr,
+                                &lane.poppet_open_overrides,
                                 n_ch,
                                 dict.map(|d| &d.poppet_limit_open),
                                 &mut table,
@@ -702,6 +831,7 @@ impl WizardProfile {
                             build_bitmap_from_addr(
                                 &format!("{} 提升阀关到位", lane_name),
                                 &lane.poppet_close_addr,
+                                &lane.poppet_close_overrides,
                                 n_ch,
                                 dict.map(|d| &d.poppet_limit_close),
                                 &mut table,
@@ -788,6 +918,7 @@ impl WizardProfile {
                             let map = build_bitmap_from_addr(
                                 &ch_label,
                                 &lane.chamber_addr,
+                                &lane.chamber_overrides,
                                 n_ch,
                                 dict_map,
                                 &mut table,
@@ -881,6 +1012,18 @@ impl WizardProfile {
             push_addr(&lane.poppet_close_addr, &mut out);
             push_addr(&lane.chamber_addr, &mut out);
             push_addr(&lane.pulse_addr, &mut out);
+            for map in [
+                &lane.poppet_on_overrides,
+                &lane.poppet_off_overrides,
+                &lane.poppet_open_overrides,
+                &lane.poppet_close_overrides,
+                &lane.chamber_overrides,
+                &lane.pulse_overrides,
+            ] {
+                for raw in map.values() {
+                    push_addr(raw, &mut out);
+                }
+            }
             // Bitmap 起始地址可能跨寄存器（如 24 箱跨 2 个寄存器），按数量展开
             match lane.mode {
                 CleaningMode::Offline => {
@@ -948,7 +1091,7 @@ impl WizardProfile {
             .iter()
             .map(|l| {
                 format!(
-                    r#"    {{"name":"{}","mode":"{}","chamber_count":"{}","valve_count":"{}","poppet_action_kind":"{}","poppet_polarity":"{}","poppet_on_addr":"{}","poppet_off_addr":"{}","poppet_status_kind":"{}","poppet_open_addr":"{}","poppet_close_addr":"{}","mismatch_timeout_ms":"{}","chamber_kind":"{}","chamber_addr":"{}","pulse_kind":"{}","pulse_addr":"{}"}}"#,
+                    r#"    {{"name":"{}","mode":"{}","chamber_count":"{}","valve_count":"{}","poppet_action_kind":"{}","poppet_polarity":"{}","poppet_on_addr":"{}","poppet_off_addr":"{}","poppet_status_kind":"{}","poppet_open_addr":"{}","poppet_close_addr":"{}","mismatch_timeout_ms":"{}","chamber_kind":"{}","chamber_addr":"{}","pulse_kind":"{}","pulse_addr":"{}","poppet_on_overrides":"{}","poppet_off_overrides":"{}","poppet_open_overrides":"{}","poppet_close_overrides":"{}","chamber_overrides":"{}","pulse_overrides":"{}"}}"#,
                     esc_json(&l.name),
                     l.mode.as_str(),
                     esc_json(&l.chamber_count),
@@ -965,6 +1108,12 @@ impl WizardProfile {
                     esc_json(&l.chamber_addr),
                     l.pulse_kind.as_str(),
                     esc_json(&l.pulse_addr),
+                    esc_json(&encode_overrides(&l.poppet_on_overrides)),
+                    esc_json(&encode_overrides(&l.poppet_off_overrides)),
+                    esc_json(&encode_overrides(&l.poppet_open_overrides)),
+                    esc_json(&encode_overrides(&l.poppet_close_overrides)),
+                    esc_json(&encode_overrides(&l.chamber_overrides)),
+                    esc_json(&encode_overrides(&l.pulse_overrides)),
                 )
             })
             .collect::<Vec<_>>()
@@ -1059,6 +1208,24 @@ impl WizardProfile {
             if let Some(v) = extract_str_field(obj, "pulse_addr") {
                 lane.pulse_addr = v;
             }
+            if let Some(v) = extract_str_field(obj, "poppet_on_overrides") {
+                lane.poppet_on_overrides = decode_overrides(&v);
+            }
+            if let Some(v) = extract_str_field(obj, "poppet_off_overrides") {
+                lane.poppet_off_overrides = decode_overrides(&v);
+            }
+            if let Some(v) = extract_str_field(obj, "poppet_open_overrides") {
+                lane.poppet_open_overrides = decode_overrides(&v);
+            }
+            if let Some(v) = extract_str_field(obj, "poppet_close_overrides") {
+                lane.poppet_close_overrides = decode_overrides(&v);
+            }
+            if let Some(v) = extract_str_field(obj, "chamber_overrides") {
+                lane.chamber_overrides = decode_overrides(&v);
+            }
+            if let Some(v) = extract_str_field(obj, "pulse_overrides") {
+                lane.pulse_overrides = decode_overrides(&v);
+            }
             lanes.push(lane);
         }
         if lanes.is_empty() {
@@ -1125,41 +1292,101 @@ fn parse_u16_range(raw: &str, label: &str, min: u16, max: u16) -> Result<u16> {
     Ok(v)
 }
 
+fn extract_non_contiguous_overrides(
+    start_addr: &str,
+    map: &BTreeMap<u16, BitBinding>,
+) -> BTreeMap<u16, String> {
+    let mut overrides = BTreeMap::new();
+    let Some((base, bit)) = parse_address_cell(start_addr.trim()) else {
+        return overrides;
+    };
+    let base_bit = bit.unwrap_or(0);
+    for (&idx, b) in map {
+        if idx == 0 {
+            continue;
+        }
+        let (exp_addr, exp_bit) = bitmap_at(base, base_bit, idx - 1);
+        if b.addr != exp_addr || b.bit != exp_bit {
+            overrides.insert(idx, format!("{}:{}", b.addr, b.bit));
+        }
+    }
+    overrides
+}
+
+fn encode_overrides(map: &BTreeMap<u16, String>) -> String {
+    map.iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .map(|(k, v)| format!("{}={}", k, v.trim()))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn decode_overrides(raw: &str) -> BTreeMap<u16, String> {
+    let mut out = BTreeMap::new();
+    for part in raw.split(';') {
+        let part = part.trim();
+        if let Some((k, v)) = part.split_once('=') {
+            if let Ok(idx) = k.trim().parse::<u16>() {
+                let val = v.trim();
+                if idx >= 1 && !val.is_empty() {
+                    out.insert(idx, val.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn build_bitmap_from_addr(
     label: &str,
     addr_raw: &str,
+    overrides: &BTreeMap<u16, String>,
     count: u16,
     dict_map: Option<&BTreeMap<u16, BitBinding>>,
     table: &mut BmsPointTable,
     tag: &str,
 ) -> Result<BTreeMap<u16, BitBinding>> {
     let trimmed = addr_raw.trim();
-    if trimmed.is_empty() {
-        bail!("{}起始地址不能为空（示例 40020:0）", label);
-    }
-    // 若与字典首个地址和长度一致，原位继承非连续位图映射
-    if let Some(dm) = dict_map {
-        if let Some((d_addr, d_len)) = bitmap_first_addr_and_len(dm) {
-            if d_addr == trimmed && d_len == count {
-                for b in dm.values() {
-                    table.effective_rows.push(ParsedRowInfo {
-                        desc: b.desc.clone(),
-                        tag: tag.to_string(),
-                        addr_str: format!("{}:{}", b.addr, b.bit),
-                        is_bitmap: true,
-                        note: String::new(),
-                    });
+    let has_overrides = overrides.values().any(|v| !v.trim().is_empty());
+
+    // 若无单点手写覆写且与字典首个地址和长度一致，原位继承非连续位图映射
+    if !has_overrides && !trimmed.is_empty() {
+        if let Some(dm) = dict_map {
+            if let Some((d_addr, d_len)) = bitmap_first_addr_and_len(dm) {
+                if d_addr == trimmed && d_len == count {
+                    for b in dm.values() {
+                        table.effective_rows.push(ParsedRowInfo {
+                            desc: b.desc.clone(),
+                            tag: tag.to_string(),
+                            addr_str: format!("{}:{}", b.addr, b.bit),
+                            is_bitmap: true,
+                            note: String::new(),
+                        });
+                    }
+                    return Ok(dm.clone());
                 }
-                return Ok(dm.clone());
             }
         }
     }
-    let (base_addr, base_bit) = parse_hr_address(trimmed, &format!("{}起始", label))?;
-    let base_bit = base_bit.unwrap_or(0);
+
+    let base_opt = if trimmed.is_empty() {
+        None
+    } else {
+        let (base_addr, base_bit) = parse_hr_address(trimmed, &format!("{}起始", label))?;
+        Some((base_addr, base_bit.unwrap_or(0)))
+    };
+
     let mut map = BTreeMap::new();
     for i in 0..count {
         let ch = i + 1;
-        let (addr, bit) = bitmap_at(base_addr, base_bit, i);
+        let (addr, bit) = if let Some(ov) = overrides.get(&ch).filter(|v| !v.trim().is_empty()) {
+            let (a, b) = parse_hr_address(ov.trim(), &format!("{} {}#", label, ch))?;
+            (a, b.unwrap_or(0))
+        } else if let Some((base_addr, base_bit)) = base_opt {
+            bitmap_at(base_addr, base_bit, i)
+        } else {
+            bail!("{} {}# 寄存器地址不能为空（可填起始地址或逐点填写，示例 40020:0）", label, ch);
+        };
         let desc = format!("{} {}", label, ch);
         table.effective_rows.push(ParsedRowInfo {
             desc: desc.clone(),
@@ -1196,17 +1423,18 @@ fn build_pulse_source(
     lane_total: usize,
     kind: PulseSignalKind,
     addr_raw: &str,
+    overrides: &BTreeMap<u16, String>,
     n_ch: u16,
     n_vl: u16,
     dict: Option<&BmsPointTable>,
     table: &mut BmsPointTable,
 ) -> Result<PulseSource> {
     let trimmed = addr_raw.trim();
-    if trimmed.is_empty() {
-        bail!("{} 脉冲阀地址不能为空", lane_name);
-    }
     match kind {
         PulseSignalKind::IntIndex => {
+            if trimmed.is_empty() {
+                bail!("{} 脉冲阀地址不能为空", lane_name);
+            }
             let (addr, bit) = parse_hr_address(trimmed, &format!("{} 脉冲阀 Int ", lane_name))?;
             if bit.is_some() {
                 bail!("{} 脉冲阀为 Int 类型，不应带位号: {}", lane_name, addr_raw);
@@ -1235,6 +1463,7 @@ fn build_pulse_source(
             let map = build_bitmap_from_addr(
                 &format!("{} 脉冲阀", lane_name),
                 trimmed,
+                overrides,
                 n_vl,
                 dict.map(|d| &d.pulse_bitmap),
                 table,
@@ -1929,5 +2158,52 @@ mod tests {
         assert_eq!(reloaded.chamber_b_idx.as_ref().map(|b| (b.addr, b.max_val)), Some((40010, 10)));
         assert_eq!(reloaded.pulse_a_idx.as_ref().map(|b| (b.addr, b.max_val)), Some((40015, 13)));
         assert_eq!(reloaded.pulse_b_idx.as_ref().map(|b| (b.addr, b.max_val)), Some((40016, 11)));
+    }
+
+    #[test]
+    fn test_validate_structure_allows_blank_addresses_for_manual_entry() {
+        let profile = WizardProfile::default_single();
+        assert!(profile.lanes[0].poppet_on_addr.is_empty());
+        assert!(profile.lanes[0].pulse_addr.is_empty());
+        assert!(
+            profile.validate_structure().is_ok(),
+            "引导定型阶段不应要求预先填写寄存器地址"
+        );
+    }
+
+    #[test]
+    fn test_manual_non_contiguous_overrides_and_json_roundtrip() {
+        let mut profile = WizardProfile::default_single();
+        let lane = &mut profile.lanes[0];
+        lane.chamber_count = "3".into();
+        lane.valve_count = "2".into();
+        lane.poppet_action_kind = PoppetActionKind::SingleBit;
+        // 不填起始地址，纯逐点手写非连续提升阀寄存器号
+        lane.poppet_on_overrides.insert(1, "40020:0".into());
+        lane.poppet_on_overrides.insert(2, "40020:5".into());
+        lane.poppet_on_overrides.insert(3, "40025:2".into());
+        // 脉冲阀填起址 + 覆写第 2# 阀
+        lane.pulse_addr = "40028:0".into();
+        lane.pulse_overrides.insert(2, "40030:4".into());
+
+        let json = profile.to_json();
+        let restored = WizardProfile::from_json(&json).unwrap();
+        assert_eq!(restored.lanes[0].poppet_on_overrides, profile.lanes[0].poppet_on_overrides);
+        assert_eq!(restored.lanes[0].pulse_overrides, profile.lanes[0].pulse_overrides);
+
+        let draft = restored.draft_addresses();
+        assert!(draft.contains(&40020) && draft.contains(&40025) && draft.contains(&40028) && draft.contains(&40030));
+
+        let (table, _) = restored.to_point_table(None).unwrap();
+        assert_eq!(table.poppet_coil_on.get(&1).map(|b| (b.addr, b.bit)), Some((40020, 0)));
+        assert_eq!(table.poppet_coil_on.get(&2).map(|b| (b.addr, b.bit)), Some((40020, 5)));
+        assert_eq!(table.poppet_coil_on.get(&3).map(|b| (b.addr, b.bit)), Some((40025, 2)));
+        match &table.views[0].groups[0].pulse_source {
+            PulseSource::SharedBitmap(m) => {
+                assert_eq!(m.get(&1).map(|b| (b.addr, b.bit)), Some((40028, 0)));
+                assert_eq!(m.get(&2).map(|b| (b.addr, b.bit)), Some((40030, 4)));
+            }
+            other => panic!("expected SharedBitmap, got {:?}", other),
+        }
     }
 }

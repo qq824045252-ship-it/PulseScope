@@ -1,23 +1,30 @@
 use gpui_kit::base::StyledExt;
 use gpui_kit::*;
 
-use crate::history::HistoryRing;
-use crate::model::{BmsPointTable, DecodedFrame, EventKind, LogFilter};
+use crate::model::{DecodedFrame, EventKind, LogFilter, PoppetPolarity};
+use crate::ui::wizard::format_live_probe;
 use crate::ui::{
-    BtnStyle, ICON_EXPORT_SVG, ICON_IMPORT_SVG, PulseScopeApp, RightTab, dark_btn, icon_btn,
+    BtnStyle, EditField, ICON_EXPORT_SVG, ICON_IMPORT_SVG, PulseScopeApp, RightTab, dark_btn,
+    icon_btn,
+};
+use crate::wizard::{
+    ChamberSignalKind, CleaningMode, PointSlotKind, PoppetActionKind, PoppetStatusKind,
+    PulseSignalKind, WizardAnalogItem, WizardLaneConfig,
 };
 
-/// 右侧浮动诊断抽屉：原始寄存器 | 变化流水（正序自动滚底） | 点表（导入 / 编辑配置 / 另存为）
+/// 右侧浮动诊断抽屉：原始寄存器 | 变化流水（正序自动滚底） | 点表（当前配置 / 点位明细）
 pub fn render_right_drawer(
+    app: &PulseScopeApp,
     frame: Option<&DecodedFrame>,
-    table: &BmsPointTable,
-    history: &HistoryRing,
-    active_tab: RightTab,
-    allow_live_write: bool,
-    log_filter: LogFilter,
-    log_scroll_handle: &ScrollHandle,
+    probe_frame: Option<&DecodedFrame>,
     cx: &mut Context<PulseScopeApp>,
 ) -> impl IntoElement {
+    let table = &app.table;
+    let history = &app.history;
+    let active_tab = app.right_tab;
+    let allow_live_write = app.allow_live_write;
+    let log_filter = app.log_filter;
+    let log_scroll_handle = &app.log_scroll_handle;
     let tab_header = div()
         .flex()
         .flex_row()
@@ -46,6 +53,7 @@ pub fn render_right_drawer(
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.right_tab = RightTab::Registers;
+                        this.sync_wizard_probe(cx);
                         cx.notify();
                     })),
                 )
@@ -62,6 +70,7 @@ pub fn render_right_drawer(
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.right_tab = RightTab::Logs;
                         this.log_scroll_handle.scroll_to_bottom();
+                        this.sync_wizard_probe(cx);
                         cx.notify();
                     })),
                 )
@@ -77,6 +86,7 @@ pub fn render_right_drawer(
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.right_tab = RightTab::PointTable;
+                        this.sync_wizard_probe(cx);
                         cx.notify();
                     })),
                 ),
@@ -129,41 +139,35 @@ pub fn render_right_drawer(
                             )),
                         )
                         .into_any_element(),
-                    RightTab::PointTable => {
-                        let has_table = !table.is_empty();
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                dark_btn("pt-edit-wiz", "编辑配置", BtnStyle::Normal).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        let step = if has_table { 1 } else { 0 };
-                                        this.open_wizard_at_step(step, cx);
-                                    }),
-                                ),
+                    RightTab::PointTable => div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            dark_btn("pt-edit-struct", "引导", BtnStyle::Ghost).on_click(
+                                cx.listener(|this, _, _, cx| this.open_wizard(cx)),
+                            ),
+                        )
+                        .child(
+                            icon_btn(
+                                "pt-exp-top",
+                                ICON_EXPORT_SVG,
+                                "另存为点表 (.xlsx)",
+                                BtnStyle::Normal,
                             )
-                            .child(
-                                icon_btn(
-                                    "pt-exp-top",
-                                    ICON_EXPORT_SVG,
-                                    "另存为点表 (.xlsx)",
-                                    BtnStyle::Normal,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.export_excel(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.save_wizard_xlsx(cx))),
+                        )
+                        .child(
+                            icon_btn(
+                                "pt-imp-top",
+                                ICON_IMPORT_SVG,
+                                "导入通用点表 (.xlsx)",
+                                BtnStyle::Primary,
                             )
-                            .child(
-                                icon_btn(
-                                    "pt-imp-top",
-                                    ICON_IMPORT_SVG,
-                                    "导入通用点表 (.xlsx)",
-                                    BtnStyle::Primary,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.import_excel(cx))),
-                            )
-                            .into_any_element()
-                    }
+                            .on_click(cx.listener(|this, _, _, cx| this.import_excel(cx))),
+                        )
+                        .into_any_element(),
                 }),
         );
 
@@ -344,222 +348,7 @@ pub fn render_right_drawer(
             }
             log_list.into_any_element()
         }
-        RightTab::PointTable => {
-            let ranges = table.coalesce_read_ranges(8, 120);
-            let range_text = if ranges.is_empty() {
-                "无".to_string()
-            } else {
-                ranges
-                    .iter()
-                    .map(|r| format!("{}..={} ({}词)", r.start_addr, r.end_addr(), r.count))
-                    .collect::<Vec<_>>()
-                    .join(" , ")
-            };
-
-            let mut pt_list = div()
-                    .id("pt-list-scroll")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .gap_1()
-                    .overflow_y_scroll();
-
-                for r in &table.effective_rows {
-                    pt_list = pt_list.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_shrink_0()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(rgb(0x0b0f17))
-                            .border_1()
-                            .border_color(rgb(0x1e293b))
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child(div().text_color(rgb(0xfbbf24)).child(r.addr_str.clone()))
-                                    .child(div().text_color(rgb(0x38bdf8)).child(r.tag.clone())),
-                            )
-                            .child(div().text_xs().text_color(rgb(0xcbd5e1)).child(r.desc.clone())),
-                    );
-                }
-
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .gap_2()
-                    .pt_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_shrink_0()
-                            .p_2()
-                            .rounded_md()
-                            .bg(rgb(0x0b0f17))
-                            .border_1()
-                            .border_color(rgb(0x1e293b))
-                            .gap_1()
-                            .text_xs()
-                            .child(format!(
-                                "点表: {}",
-                                if table.is_empty() {
-                                    "未加载"
-                                } else {
-                                    &table.source_name
-                                }
-                            ))
-                            .child(div().text_color(rgb(0x94a3b8)).child(format!(
-                                "有效点位 {} · 模拟量 {} · 分组 {} · 已启用 {}",
-                                table.effective_rows.len(),
-                                table.analogs.len(),
-                                table.group_options.len(),
-                                table.enabled_groups.len()
-                            )))
-                            .child(
-                                div()
-                                    .text_color(rgb(0x38bdf8))
-                                    .child(format!("FC03 合并读段: {}", range_text)),
-                            ),
-                    )
-                    .child({
-                        let mut usage = div()
-                            .flex()
-                            .flex_col()
-                            .flex_shrink_0()
-                            .p_2()
-                            .rounded_md()
-                            .bg(rgb(0x0b0f17))
-                            .border_1()
-                            .border_color(rgb(0x1e293b))
-                            .gap_1p5()
-                            .text_xs()
-                            .child(div().text_color(rgb(0x94a3b8)).child(
-                                "实际使用分组（导入点表后默认全部启用，取消勾选的分组不参与监控与波形）",
-                            ));
-                        if table.group_options.is_empty() {
-                            usage = usage.child(div().text_color(rgb(0x64748b)).child("当前点表未识别到箱体/脉冲阀分组"));
-                        } else {
-                            let mut chips = div().flex().flex_row().flex_wrap().gap_1();
-                            for (gi, opt) in table.group_options.iter().enumerate() {
-                                let enabled = table.enabled_groups.contains(&opt.key);
-                                let key = opt.key.clone();
-                                chips = chips.child(
-                                    dark_btn(
-                                        ("grp-use", gi),
-                                        format!("{} {}", if enabled { "✓" } else { "○" }, opt.group.name),
-                                        if enabled { BtnStyle::Primary } else { BtnStyle::Normal },
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_group(&key, cx);
-                                    })),
-                                );
-                            }
-                            usage = usage.child(chips);
-                            for (gi, opt) in table.group_options.iter().enumerate() {
-                                let (on_key, off_key) = crate::model::poppet_signal_keys(&opt.key);
-                                let is_poppet = matches!(
-                                    opt.group.chamber_source,
-                                    crate::model::ChamberSource::PoppetBitmap { .. }
-                                );
-                                if !is_poppet {
-                                    continue;
-                                }
-                                let mut sig_row = div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .pt_1()
-                                    .child(
-                                        div()
-                                            .text_color(rgb(0x94a3b8))
-                                            .child(format!(
-                                                "{} 提升阀线圈信号（可单独勾选）",
-                                                opt.group.name
-                                            )),
-                                    );
-                                for (si, (sig_key, sig_label)) in
-                                    [(on_key, "得电"), (off_key, "失电")]
-                                        .into_iter()
-                                        .enumerate()
-                                {
-                                    let enabled = table.enabled_signals.contains(&sig_key);
-                                    let addr_hint = match &opt.group.chamber_source {
-                                        crate::model::ChamberSource::PoppetBitmap {
-                                            coil_on,
-                                            coil_off,
-                                            ..
-                                        } => {
-                                            if si == 0 {
-                                                coil_on.values().map(|b| b.addr).min()
-                                            } else {
-                                                coil_off.values().map(|b| b.addr).min()
-                                            }
-                                        }
-                                        _ => None,
-                                    }
-                                    .map(|a| format!(" {}", a))
-                                    .unwrap_or_default();
-                                    let key = sig_key.clone();
-                                    sig_row = sig_row.child(
-                                        dark_btn(
-                                            ("poppet-sig", gi * 10 + si),
-                                            format!("{} {}{}", if enabled { "✓" } else { "○" }, sig_label, addr_hint),
-                                            if enabled { BtnStyle::Primary } else { BtnStyle::Normal },
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_signal(&key, cx);
-                                        })),
-                                    );
-                                }
-                                usage = usage.child(sig_row);
-                            }
-                            if !table.analogs.is_empty() {
-                                let mut analog_row = div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .pt_1()
-                                    .child(
-                                        div()
-                                            .text_color(rgb(0x94a3b8))
-                                            .child("模拟量信号（可单独勾选）"),
-                                    );
-                                for (ai, a) in table.analogs.iter().enumerate() {
-                                    let enabled = table.enabled_analogs.contains(&a.addr);
-                                    let addr = a.addr;
-                                    analog_row = analog_row.child(
-                                        dark_btn(
-                                            ("analog-use", ai),
-                                            format!("{} {} ({})", if enabled { "✓" } else { "○" }, a.name, a.addr),
-                                            if enabled { BtnStyle::Primary } else { BtnStyle::Normal },
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_analog(addr, cx);
-                                        })),
-                                    );
-                                }
-                                usage = usage.child(analog_row);
-                            }
-                        }
-                        usage
-                    })
-                    .child(pt_list)
-                    .into_any_element()
-        }
+        RightTab::PointTable => render_unified_point_table(app, probe_frame, cx).into_any_element(),
     };
 
     div()
@@ -578,3 +367,986 @@ pub fn render_right_drawer(
         .child(body)
 }
 
+
+/// 统一可编辑「点表」面板（唯一寄存器号真相源）：
+/// 引导定型后信号类型已固定，此处只展示当前架构实际用到的信号分组，
+/// 支持起址顺排、展开逐点手写非连续寄存器号、实时读数核对、应用生效与另存为标准配置。
+fn render_unified_point_table(
+    app: &PulseScopeApp,
+    frame: Option<&DecodedFrame>,
+    cx: &mut Context<PulseScopeApp>,
+) -> impl IntoElement {
+    let table = &app.table;
+    let profile = &app.wizard_profile;
+    let lane_count = profile.lanes.len();
+    let lane_idx = app.wizard_lane_idx.min(lane_count.saturating_sub(1));
+
+    let mut scroll = div()
+        .id("pt-unified-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .gap_2()
+        .pt_2()
+        .overflow_y_scroll();
+
+    if let Some(lane) = profile.lanes.get(lane_idx) {
+        let mode_str = match lane.mode {
+            CleaningMode::Offline => "离线",
+            CleaningMode::Online => "在线",
+        };
+        let signal_summary = match lane.mode {
+            CleaningMode::Offline => {
+                let act = match lane.poppet_action_kind {
+                    PoppetActionKind::SingleBit => "单线圈",
+                    PoppetActionKind::DualBit => "双线圈",
+                };
+                let st = match lane.poppet_status_kind {
+                    PoppetStatusKind::None => "无限位",
+                    PoppetStatusKind::SingleCloseLimit => "单关限位",
+                    PoppetStatusKind::DualLimit => "双限位",
+                };
+                let pl = match lane.pulse_kind {
+                    PulseSignalKind::IntIndex => "脉冲Int",
+                    PulseSignalKind::SharedBitmap => "脉冲共用Bool",
+                    PulseSignalKind::MatrixBitmap => "脉冲独立Bool",
+                };
+                format!("{} · {} · {} · {}", mode_str, act, st, pl)
+            }
+            CleaningMode::Online => {
+                let ch = match lane.chamber_kind {
+                    ChamberSignalKind::IntIndex => "箱体Int",
+                    ChamberSignalKind::Bitmap => "箱体Bool",
+                    ChamberSignalKind::None => "无箱体号",
+                };
+                let pl = match lane.pulse_kind {
+                    PulseSignalKind::IntIndex => "脉冲Int",
+                    PulseSignalKind::SharedBitmap => "脉冲共用Bool",
+                    PulseSignalKind::MatrixBitmap => "脉冲独立Bool",
+                };
+                format!("{} · {} · {}", mode_str, ch, pl)
+            }
+        };
+
+        // 1. 已定型架构摘要 + 改结构 / 载入标准配置
+        let mut header_card = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(0x0b1221))
+            .border_1()
+            .border_color(rgb(0x1e2d4a))
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(rgb(0x7dd3fc))
+                            .child(format!("已定型点表（共 {} 路）", lane_count)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                dark_btn("pt-load-std", "载入标准配置", BtnStyle::Ghost)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_wizard_json(cx);
+                                    })),
+                            )
+                            .child(
+                                dark_btn("pt-change-struct", "修改结构", BtnStyle::Ghost)
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_wizard(cx))),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child(format!("{}：{}", lane.name, signal_summary)),
+            );
+
+        if lane_count > 1 {
+            let mut lane_tabs = div().flex().flex_row().flex_wrap().gap_1().pt_0p5();
+            for (idx, l) in profile.lanes.iter().enumerate() {
+                lane_tabs = lane_tabs.child(
+                    dark_btn(
+                        ("pt-lane-tab", idx),
+                        l.name.clone(),
+                        if idx == lane_idx {
+                            BtnStyle::Primary
+                        } else {
+                            BtnStyle::Normal
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.wizard_lane_idx = idx;
+                        this.editing_field = None;
+                        cx.notify();
+                    })),
+                );
+            }
+            header_card = header_card.child(lane_tabs);
+        }
+        scroll = scroll.child(header_card);
+
+        // 2. 规模 / 极性 + 各定型信号寄存器号（起址顺排 + 展开逐点可改）
+        let n_ch = lane
+            .chamber_count
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(12)
+            .clamp(1, 64);
+        let n_vl = lane
+            .valve_count
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(13)
+            .clamp(1, 64);
+
+        let mut lane_card = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(0x0b0f17))
+            .border_1()
+            .border_color(rgb(0x1e293b))
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(div().text_xs().text_color(rgb(0x94a3b8)).child("箱数"))
+                            .child(drawer_input(
+                                app,
+                                ("pt-ch-cnt", lane_idx),
+                                "12",
+                                EditField::WizChamberCount(lane_idx),
+                                44.0,
+                                cx,
+                            ))
+                            .child(div().text_xs().text_color(rgb(0x94a3b8)).child("阀数"))
+                            .child(drawer_input(
+                                app,
+                                ("pt-vl-cnt", lane_idx),
+                                "13",
+                                EditField::WizValveCount(lane_idx),
+                                44.0,
+                                cx,
+                            )),
+                    )
+                    .child(if lane.mode == CleaningMode::Offline {
+                        let is_rev = lane.poppet_polarity == PoppetPolarity::EnergizeToOpen;
+                        dark_btn(
+                            ("pt-pol-toggle", lane_idx),
+                            if is_rev { "极性: 得电=开" } else { "极性: 得电=关" },
+                            if is_rev { BtnStyle::Primary } else { BtnStyle::Ghost },
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(l) = this.wizard_profile.lanes.get_mut(lane_idx) {
+                                l.poppet_polarity = match l.poppet_polarity {
+                                    PoppetPolarity::EnergizeToClose => {
+                                        PoppetPolarity::EnergizeToOpen
+                                    }
+                                    PoppetPolarity::EnergizeToOpen => {
+                                        PoppetPolarity::EnergizeToClose
+                                    }
+                                };
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }),
+            );
+
+        match lane.mode {
+            CleaningMode::Offline => {
+                lane_card = lane_card.child(render_bitmap_slot_group(
+                    app,
+                    lane,
+                    lane_idx,
+                    PointSlotKind::PoppetOn,
+                    "提升阀得电",
+                    "箱",
+                    n_ch,
+                    "40020:0",
+                    EditField::WizPoppetOnAddr(lane_idx),
+                    frame,
+                    cx,
+                ));
+                if lane.poppet_action_kind == PoppetActionKind::DualBit {
+                    lane_card = lane_card.child(render_bitmap_slot_group(
+                        app,
+                        lane,
+                        lane_idx,
+                        PointSlotKind::PoppetOff,
+                        "提升阀失电",
+                        "箱",
+                        n_ch,
+                        "40024:0",
+                        EditField::WizPoppetOffAddr(lane_idx),
+                        frame,
+                        cx,
+                    ));
+                }
+                if lane.poppet_status_kind == PoppetStatusKind::DualLimit {
+                    lane_card = lane_card.child(render_bitmap_slot_group(
+                        app,
+                        lane,
+                        lane_idx,
+                        PointSlotKind::PoppetOpen,
+                        "开到位限位",
+                        "箱",
+                        n_ch,
+                        "40025:0",
+                        EditField::WizPoppetOpenAddr(lane_idx),
+                        frame,
+                        cx,
+                    ));
+                }
+                if lane.poppet_status_kind != PoppetStatusKind::None {
+                    lane_card = lane_card.child(render_bitmap_slot_group(
+                        app,
+                        lane,
+                        lane_idx,
+                        PointSlotKind::PoppetClose,
+                        "关到位限位",
+                        "箱",
+                        n_ch,
+                        "40026:0",
+                        EditField::WizPoppetCloseAddr(lane_idx),
+                        frame,
+                        cx,
+                    ));
+                    lane_card = lane_card.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .w(px(76.0))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child("告警宽限"),
+                            )
+                            .child(drawer_input(
+                                app,
+                                ("pt-mismatch-ms", lane_idx),
+                                "3000",
+                                EditField::WizMismatchMs(lane_idx),
+                                74.0,
+                                cx,
+                            ))
+                            .child(div().text_xs().text_color(rgb(0x64748b)).child("ms")),
+                    );
+                }
+            }
+            CleaningMode::Online => match lane.chamber_kind {
+                ChamberSignalKind::IntIndex => {
+                    lane_card = lane_card.child(drawer_int_addr_row(
+                        app,
+                        "箱体号 Int",
+                        ("pt-ch-addr", lane_idx),
+                        "40009",
+                        EditField::WizChamberAddr(lane_idx),
+                        &lane.chamber_addr,
+                        frame,
+                        cx,
+                    ));
+                }
+                ChamberSignalKind::Bitmap => {
+                    lane_card = lane_card.child(render_bitmap_slot_group(
+                        app,
+                        lane,
+                        lane_idx,
+                        PointSlotKind::Chamber,
+                        "箱体号 Bool",
+                        "箱",
+                        n_ch,
+                        "40032:0",
+                        EditField::WizChamberAddr(lane_idx),
+                        frame,
+                        cx,
+                    ));
+                }
+                ChamberSignalKind::None => {}
+            },
+        }
+
+        match lane.pulse_kind {
+            PulseSignalKind::IntIndex => {
+                lane_card = lane_card.child(drawer_int_addr_row(
+                    app,
+                    "脉冲阀 Int",
+                    ("pt-pulse-addr", lane_idx),
+                    "40015",
+                    EditField::WizPulseAddr(lane_idx),
+                    &lane.pulse_addr,
+                    frame,
+                    cx,
+                ));
+            }
+            PulseSignalKind::SharedBitmap => {
+                lane_card = lane_card.child(render_bitmap_slot_group(
+                    app,
+                    lane,
+                    lane_idx,
+                    PointSlotKind::Pulse,
+                    "脉冲阀 Bool",
+                    "阀",
+                    n_vl,
+                    "40028:0",
+                    EditField::WizPulseAddr(lane_idx),
+                    frame,
+                    cx,
+                ));
+            }
+            PulseSignalKind::MatrixBitmap => {
+                lane_card = lane_card.child(drawer_int_addr_row(
+                    app,
+                    "脉冲矩阵起址",
+                    ("pt-pulse-addr", lane_idx),
+                    "40040:0",
+                    EditField::WizPulseAddr(lane_idx),
+                    &lane.pulse_addr,
+                    frame,
+                    cx,
+                ));
+            }
+        }
+
+        scroll = scroll.child(lane_card);
+    }
+
+    // 3. 模拟量（可增删、改名、手写寄存器号 + 实时读数）
+    let mut analog_card = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .p_2()
+        .rounded_md()
+        .bg(rgb(0x0b0f17))
+        .border_1()
+        .border_color(rgb(0x1e293b))
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(rgb(0xcbd5e1))
+                        .child("模拟量（留空忽略）"),
+                )
+                .child(
+                    dark_btn("pt-ana-add", "+ 新增", BtnStyle::Ghost).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            let next_no = this.wizard_profile.analogs.len() + 1;
+                            this.wizard_profile.analogs.push(WizardAnalogItem {
+                                name: format!("模拟量 {}", next_no),
+                                addr: String::new(),
+                                enabled: true,
+                            });
+                            this.wizard_error = None;
+                            cx.notify();
+                        },
+                    )),
+                ),
+        );
+
+    for (idx, item) in profile.analogs.iter().enumerate() {
+        let (probe_text, probe_color) = format_live_probe(&item.addr, false, frame);
+        analog_card = analog_card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    dark_btn(
+                        ("pt-ana-en", idx),
+                        if item.enabled { "✓" } else { "○" },
+                        if item.enabled {
+                            BtnStyle::Success
+                        } else {
+                            BtnStyle::Ghost
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(a) = this.wizard_profile.analogs.get_mut(idx) {
+                            a.enabled = !a.enabled;
+                        }
+                        this.sync_wizard_probe(cx);
+                        cx.notify();
+                    })),
+                )
+                .child(drawer_input(
+                    app,
+                    ("pt-ana-name", idx),
+                    "名称",
+                    EditField::WizAnalogName(idx),
+                    86.0,
+                    cx,
+                ))
+                .child(drawer_input(
+                    app,
+                    ("pt-ana-addr", idx),
+                    "40001",
+                    EditField::WizAnalogAddr(idx),
+                    72.0,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(probe_color)
+                        .overflow_hidden()
+                        .child(probe_text),
+                )
+                .child(
+                    dark_btn(("pt-ana-del", idx), "×", BtnStyle::Ghost).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if idx < this.wizard_profile.analogs.len() {
+                                this.wizard_profile.analogs.remove(idx);
+                                this.editing_field = None;
+                                this.wizard_error = None;
+                                this.sync_wizard_probe(cx);
+                                cx.notify();
+                            }
+                        },
+                    )),
+                ),
+        );
+    }
+    scroll = scroll.child(analog_card);
+
+    // 4. 当前已生效点表的运行态摘要与分组勾选（有生效点表时展示）
+    if !table.is_empty() {
+        let ranges = table.coalesce_read_ranges(8, 120);
+        let range_text = if ranges.is_empty() {
+            "无".to_string()
+        } else {
+            ranges
+                .iter()
+                .map(|r| format!("{}..={} ({}词)", r.start_addr, r.end_addr(), r.count))
+                .collect::<Vec<_>>()
+                .join(" , ")
+        };
+
+        let mut runtime_card = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(0x0b0f17))
+            .border_1()
+            .border_color(rgb(0x1e293b))
+            .gap_1p5()
+            .text_xs()
+            .child(
+                div()
+                    .text_color(rgb(0x94a3b8))
+                    .child(format!(
+                        "已生效: {} ({} 点)",
+                        table.source_name,
+                        table.effective_rows.len()
+                    )),
+            )
+            .child(
+                div()
+                    .text_color(rgb(0x38bdf8))
+                    .child(format!("FC03 合并读段: {}", range_text)),
+            );
+
+        if !table.group_options.is_empty() {
+            let mut chips = div().flex().flex_row().flex_wrap().gap_1();
+            for (gi, opt) in table.group_options.iter().enumerate() {
+                let enabled = table.enabled_groups.contains(&opt.key);
+                let key = opt.key.clone();
+                chips = chips.child(
+                    dark_btn(
+                        ("grp-use", gi),
+                        format!("{} {}", if enabled { "✓" } else { "○" }, opt.group.name),
+                        if enabled {
+                            BtnStyle::Primary
+                        } else {
+                            BtnStyle::Normal
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_group(&key, cx);
+                    })),
+                );
+            }
+            runtime_card = runtime_card.child(chips);
+
+            for (gi, opt) in table.group_options.iter().enumerate() {
+                let (on_key, off_key) = crate::model::poppet_signal_keys(&opt.key);
+                let is_poppet = matches!(
+                    opt.group.chamber_source,
+                    crate::model::ChamberSource::PoppetBitmap { .. }
+                );
+                if !is_poppet {
+                    continue;
+                }
+                let mut sig_row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(div().text_color(rgb(0x94a3b8)).child("线圈:"));
+                for (si, (sig_key, sig_label)) in
+                    [(on_key, "得电"), (off_key, "失电")].into_iter().enumerate()
+                {
+                    let enabled = table.enabled_signals.contains(&sig_key);
+                    let key = sig_key.clone();
+                    sig_row = sig_row.child(
+                        dark_btn(
+                            ("poppet-sig", gi * 10 + si),
+                            format!("{} {}", if enabled { "✓" } else { "○" }, sig_label),
+                            if enabled {
+                                BtnStyle::Primary
+                            } else {
+                                BtnStyle::Normal
+                            },
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_signal(&key, cx);
+                        })),
+                    );
+                }
+                runtime_card = runtime_card.child(sig_row);
+            }
+        }
+        scroll = scroll.child(runtime_card);
+    }
+
+    let mut wrapper = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .gap_2()
+        .child(scroll);
+
+    if let Some(err) = app.wizard_error.as_deref() {
+        wrapper = wrapper.child(
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .bg(rgb(0x4c0519))
+                .border_1()
+                .border_color(rgb(0xf43f5e))
+                .text_xs()
+                .text_color(rgb(0xfecdd3))
+                .child(err.to_string()),
+        );
+    }
+
+    wrapper.child(
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_1p5()
+            .pt_1()
+            .border_t_1()
+            .border_color(rgb(0x1e293b))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        dark_btn("pt-cfg-apply", "应用生效", BtnStyle::Success)
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_wizard_profile(cx);
+                            })),
+                    )
+                    .child(
+                        dark_btn("pt-cfg-reload", "重置", BtnStyle::Ghost).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.reload_wizard_profile_from_table(cx);
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        dark_btn("pt-save-std", "另存为标准配置 (.json)", BtnStyle::Primary)
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_wizard_json(cx);
+                            })),
+                    )
+                    .child(
+                        dark_btn("pt-save-xlsx", "另存为 .xlsx", BtnStyle::Normal).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.save_wizard_xlsx(cx);
+                            }),
+                        ),
+                    ),
+            ),
+    )
+}
+
+/// 位图信号分组行：顶部起址顺排输入框 + 实时读数 + 展开逐点手写任意非连续寄存器号。
+#[allow(clippy::too_many_arguments)]
+fn render_bitmap_slot_group(
+    app: &PulseScopeApp,
+    lane: &WizardLaneConfig,
+    lane_idx: usize,
+    slot_kind: PointSlotKind,
+    label: &'static str,
+    unit: &'static str,
+    count: u16,
+    placeholder: &'static str,
+    start_field: EditField,
+    frame: Option<&DecodedFrame>,
+    cx: &mut Context<PulseScopeApp>,
+) -> impl IntoElement {
+    let slot_code = match slot_kind {
+        PointSlotKind::PoppetOn => 1usize,
+        PointSlotKind::PoppetOff => 2,
+        PointSlotKind::PoppetOpen => 3,
+        PointSlotKind::PoppetClose => 4,
+        PointSlotKind::Chamber => 5,
+        PointSlotKind::Pulse => 6,
+    };
+    let start_str = lane.start_addr_for(slot_kind);
+    let overrides = lane.overrides_for(slot_kind);
+    let override_cnt = overrides.values().filter(|v| !v.trim().is_empty()).count();
+    let expanded = app.expanded_slots.contains(&(lane_idx, slot_kind));
+    let (probe_text, probe_color) = format_live_probe(start_str, true, frame);
+
+    let mut group = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .w(px(72.0))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child(label),
+                )
+                .child(drawer_input(
+                    app,
+                    ("pt-slot-start", lane_idx * 10 + slot_code),
+                    placeholder,
+                    start_field,
+                    78.0,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(0x090d16))
+                        .border_1()
+                        .border_color(rgb(0x1e293b))
+                        .text_xs()
+                        .text_color(probe_color)
+                        .overflow_hidden()
+                        .child(if override_cnt > 0 && start_str.trim().is_empty() {
+                            format!("已手写 {}/{}", override_cnt, count)
+                        } else {
+                            probe_text
+                        }),
+                )
+                .child(
+                    dark_btn(
+                        ("pt-slot-exp", lane_idx * 10 + slot_code),
+                        if expanded {
+                            "收起".to_string()
+                        } else if override_cnt > 0 {
+                            format!("逐点*{}", override_cnt)
+                        } else {
+                            format!("逐点({})", count)
+                        },
+                        if expanded || override_cnt > 0 {
+                            BtnStyle::Primary
+                        } else {
+                            BtnStyle::Ghost
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let key = (lane_idx, slot_kind);
+                        if !this.expanded_slots.remove(&key) {
+                            this.expanded_slots.insert(key);
+                        }
+                        cx.notify();
+                    })),
+                ),
+        );
+
+    if expanded {
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pl_2()
+            .py_1()
+            .border_l_1()
+            .border_color(rgb(0x334155));
+
+        if override_cnt > 0 {
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(rgb(0x7dd3fc))
+                            .child(format!("已自定义 {} 个点位寄存器号", override_cnt)),
+                    )
+                    .child(
+                        dark_btn(
+                            ("pt-slot-clr", lane_idx * 10 + slot_code),
+                            "清空自定义",
+                            BtnStyle::Ghost,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(l) = this.wizard_profile.lanes.get_mut(lane_idx) {
+                                l.overrides_for_mut(slot_kind).clear();
+                            }
+                            this.editing_field = None;
+                            this.sync_wizard_probe(cx);
+                            cx.notify();
+                        })),
+                    ),
+            );
+        }
+
+        for idx in 1..=count {
+            let eff_addr = lane.effective_point_addr(slot_kind, idx);
+            let is_overridden = overrides
+                .get(&idx)
+                .is_some_and(|v| !v.trim().is_empty());
+            let (p_text, p_color) = format_live_probe(&eff_addr, true, frame);
+            let field = EditField::WizPointAddr(lane_idx, slot_kind, idx);
+            let active = app.editing_field == Some(field);
+            let display = if active {
+                let raw = overrides.get(&idx).map(|s| s.as_str()).unwrap_or("");
+                format!("{}|", raw)
+            } else if eff_addr.is_empty() {
+                placeholder.to_string()
+            } else {
+                eff_addr.clone()
+            };
+            let seed_addr = eff_addr.clone();
+
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w(px(46.0))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(if is_overridden {
+                                rgb(0xfbbf24)
+                            } else {
+                                rgb(0x94a3b8)
+                            })
+                            .child(format!("{}#{}", idx, unit)),
+                    )
+                    .child(
+                        div()
+                            .id((
+                                "pt-cell",
+                                lane_idx * 1000 + slot_code * 100 + idx as usize,
+                            ))
+                            .w(px(84.0))
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(0x0f172a))
+                            .border_1()
+                            .border_color(if active {
+                                rgb(0x38bdf8)
+                            } else if is_overridden {
+                                rgb(0xf59e0b)
+                            } else {
+                                rgb(0x334155)
+                            })
+                            .text_xs()
+                            .text_color(if eff_addr.is_empty() && !active {
+                                rgb(0x64748b)
+                            } else {
+                                rgb(0xf8fafc)
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(l) = this.wizard_profile.lanes.get_mut(lane_idx) {
+                                    l.overrides_for_mut(slot_kind)
+                                        .entry(idx)
+                                        .or_insert_with(|| seed_addr.clone());
+                                }
+                                this.editing_field = Some(field);
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child(display),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(p_color)
+                            .overflow_hidden()
+                            .child(p_text),
+                    ),
+            );
+        }
+        group = group.child(rows);
+    }
+
+    group
+}
+
+fn drawer_int_addr_row(
+    app: &PulseScopeApp,
+    label: &'static str,
+    id: (&'static str, usize),
+    placeholder: &'static str,
+    field: EditField,
+    addr_str: &str,
+    frame: Option<&DecodedFrame>,
+    cx: &mut Context<PulseScopeApp>,
+) -> impl IntoElement {
+    let is_bit = addr_str.contains(':') || placeholder.contains(':');
+    let (probe_text, probe_color) = format_live_probe(addr_str, is_bit, frame);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .w(px(72.0))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(rgb(0x94a3b8))
+                .child(label),
+        )
+        .child(drawer_input(app, id, placeholder, field, 78.0, cx))
+        .child(
+            div()
+                .flex_1()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(rgb(0x090d16))
+                .border_1()
+                .border_color(rgb(0x1e293b))
+                .text_xs()
+                .text_color(probe_color)
+                .overflow_hidden()
+                .child(probe_text),
+        )
+}
+
+fn drawer_input(
+    app: &PulseScopeApp,
+    id: (&'static str, usize),
+    placeholder: &'static str,
+    field: EditField,
+    width: f32,
+    cx: &mut Context<PulseScopeApp>,
+) -> impl IntoElement {
+    let active = app.editing_field == Some(field);
+    let raw = app.field_value(field).unwrap_or("");
+    let raw_empty = raw.is_empty();
+    let display = if active {
+        format!("{}|", raw)
+    } else if raw_empty {
+        placeholder.to_string()
+    } else {
+        raw.to_string()
+    };
+    div()
+        .id(id)
+        .w(px(width))
+        .flex_shrink_0()
+        .px_1p5()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(0x0f172a))
+        .border_1()
+        .border_color(if active { rgb(0x38bdf8) } else { rgb(0x334155) })
+        .text_xs()
+        .text_color(if raw_empty && !active {
+            rgb(0x64748b)
+        } else {
+            rgb(0xf8fafc)
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.editing_field = Some(field);
+            window.focus(&this.focus_handle, cx);
+            cx.notify();
+        }))
+        .child(display)
+}
