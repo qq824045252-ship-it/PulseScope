@@ -257,56 +257,318 @@ fn render_timing_strip(timing: &TimingStats, is_preview: bool) -> impl IntoEleme
         ))
 }
 
+/// 点表已加载后引导卡片顶部的图标（列表勾选）
+const ICON_ONBOARD_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></svg>"##;
+
+
+/// 尚未应用任何点表（未导入 Excel、也未手动应用公共配置）时的引导页：
+/// 第一步先连接设备，连接成功后再选择手动配置公共点位或导入 Excel 点表。
+pub fn render_empty_schematic(
+    status_line: &str,
+    connected: bool,
+    cx: &mut Context<PulseScopeApp>,
+) -> impl IntoElement {
+    let (title, badge, desc) = if connected {
+        (
+            "第二步：选择配置方式",
+            "已连接设备",
+            "设备已连接。现在可以在右侧「点表 → 公共配置」里直接填写公共点位生成点表，也可以导入项目 Excel 点位表；两者共用同一套配置项。",
+        )
+    } else {
+        (
+            "第一步：连接设备",
+            "连接后可选择手动配置或导入配置",
+            "不需要先导入点表也能连接。连接后在右侧「点表 → 公共配置」填写公共点位，或导入任意项目 Excel 点位表。",
+        )
+    };
+
+    let mut buttons = div().flex().flex_row().flex_wrap().justify_center().gap_2().pt_1();
+    if !connected {
+        buttons = buttons.child(
+            dark_btn("empty-connect", "连接设备", BtnStyle::Success)
+                .px_4()
+                .py_1p5()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_conn_modal = true;
+                    cx.notify();
+                })),
+        );
+    }
+    buttons = buttons
+        .child(
+            dark_btn("empty-config", "手动配置公共点位", BtnStyle::Primary)
+                .px_4()
+                .py_1p5()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_drawer = true;
+                    this.right_tab = crate::ui::RightTab::PointTable;
+                    this.pt_common_mode = true;
+                    this.show_conn_modal = false;
+                    this.editing_field = None;
+                    this.config_error = None;
+                    cx.notify();
+                })),
+        )
+        .child(
+            dark_btn("empty-import", "导入 Excel 点表 (.xlsx)", BtnStyle::Normal)
+                .px_4()
+                .py_1p5()
+                .on_click(cx.listener(|this, _, _, cx| this.import_excel(cx))),
+        )
+        .child(
+            dark_btn("empty-export", "导出标准模板 (.xlsx)", BtnStyle::Ghost)
+                .px_4()
+                .py_1p5()
+                .on_click(cx.listener(|this, _, _, cx| this.export_excel(cx))),
+        );
+
+    div()
+        .id("schematic-empty")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .items_center()
+        .justify_center()
+        .p_6()
+        .rounded_lg()
+        .bg(rgb(0x111827))
+        .border_1()
+        .border_color(rgb(0x1f2937))
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().text_sm().font_semibold().child(title))
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(0x1e293b))
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child(badge),
+                ),
+        )
+        .child(div().text_xs().text_color(rgb(0x94a3b8)).child(desc))
+        .child(buttons)
+        .child(div().text_xs().text_color(rgb(0x64748b)).child(status_line.to_string()))
+}
+
+/// 引导跳转到诊断抽屉「点表」页（关闭/启用分组、查看解析明细）
+fn open_point_table_drawer(
+    cx: &mut Context<PulseScopeApp>,
+) -> impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static {
+    cx.listener(|this, _, _, cx| {
+        this.show_drawer = true;
+        this.right_tab = crate::ui::RightTab::PointTable;
+        this.pt_common_mode = false;
+        this.editing_field = None;
+        cx.notify();
+    })
+}
+
+/// 点表已加载后的紧凑引导条：默认全部启用，引导用户到诊断抽屉关闭不用的分组。
+/// 不提供启用候选卡片——分组默认启用，若要关闭请到诊断抽屉「点表」。
+fn render_point_table_guide(
+    table: &BmsPointTable,
+    connected: bool,
+    cx: &mut Context<PulseScopeApp>,
+) -> impl IntoElement {
+    let has_groups = !table.group_options.is_empty();
+    let any_enabled = has_groups && !table.views.first().map(|v| v.groups.is_empty()).unwrap_or(true);
+    let title = if !has_groups {
+        "点表已加载 · 仅包含模拟量或寄存器点位"
+    } else if any_enabled {
+        "点表已加载，全部分组默认已启用"
+    } else {
+        "所有分组均已关闭"
+    };
+    let analog_names = if table.analogs.is_empty() {
+        String::new()
+    } else {
+        let mut names: Vec<String> = table
+            .analogs
+            .iter()
+            .take(6)
+            .map(|a| format!("{}({})", a.name, a.addr))
+            .collect();
+        if table.analogs.len() > 6 {
+            names.push(format!("等 {} 个", table.analogs.len()));
+        }
+        format!("（{}）", names.join("、"))
+    };
+    let desc = if !has_groups {
+        format!(
+            "当前点表「{}」解析出 {} 个有效点位、模拟量 {} 个{}，但未识别到箱体 / 脉冲阀分组。可在「诊断抽屉 → 点表 → 公共配置」中补充配置。",
+            table.source_name,
+            table.effective_rows.len(),
+            table.analogs.len(),
+            analog_names
+        )
+    } else {
+        format!(
+            "当前点表「{}」解析出 {} 个有效点位、模拟量 {} 个{}。在右上「诊断抽屉 → 点表」中重新勾选需要监控的分组，界面会立即恢复显示。",
+            table.source_name,
+            table.effective_rows.len(),
+            table.analogs.len(),
+            analog_names
+        )
+    };
+
+    let mut actions = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .justify_center()
+        .items_center()
+        .gap_2();
+    if !connected {
+        actions = actions.child(
+            dark_btn("onb-connect", "配置并连接设备", BtnStyle::Success)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_conn_modal = true;
+                    cx.notify();
+                })),
+        );
+    }
+    actions = actions
+        .child(
+            dark_btn(
+                "onb-open-pt",
+                if any_enabled {
+                    "打开诊断抽屉关闭不用的分组"
+                } else {
+                    "打开诊断抽屉"
+                },
+                BtnStyle::Primary,
+            )
+            .on_click(open_point_table_drawer(cx)),
+        )
+        .child(
+            dark_btn("onb-import", "导入其他点表", BtnStyle::Ghost)
+                .on_click(cx.listener(|this, _, _, cx| this.import_excel(cx))),
+        );
+
+    div()
+        .id("schematic-onboarding")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .py_6()
+        .px_4()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(54.0))
+                        .h(px(54.0))
+                        .rounded_full()
+                        .bg(rgb(0x0c4a6e))
+                        .border_1()
+                        .border_color(rgb(0x0ea5e9))
+                        .child(
+                            svg()
+                                .data(ICON_ONBOARD_SVG)
+                                .size(px(24.0))
+                                .text_color(rgb(0x7dd3fc)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_base()
+                        .font_semibold()
+                        .text_color(rgb(0xf8fafc))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .max_w(px(620.0))
+                        .text_center()
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child(desc),
+                ),
+        )
+        .child(actions)
+}
+
+/// 点表加载后的顶部引导条：全部分组默认已启用，引导到诊断抽屉关闭不用的分组。
+fn render_default_enabled_banner(
+    cx: &mut Context<PulseScopeApp>,
+) -> impl IntoElement {
+    div()
+        .id("schematic-enabled-banner")
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .py_1p5()
+        .rounded_md()
+        .bg(rgb(0x0b1221))
+        .border_1()
+        .border_color(rgb(0x1e2d4a))
+        .text_xs()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(0x064e3b))
+                        .border_1()
+                        .border_color(rgb(0x10b981))
+                        .text_color(rgb(0xd1fae5))
+                        .child("全部已启用"),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(0xcbd5e1))
+                        .child("点表加载后全部分组默认已启用，现场不用的分组请到「诊断抽屉 → 点表」中关闭。"),
+                ),
+        )
+        .child(
+            dark_btn("banner-open-pt", "去关闭不用的分组", BtnStyle::Primary)
+                .on_click(open_point_table_drawer(cx)),
+        )
+}
+
 /// 渲染纯瞬时状态示意图（全宽排布，完全由点表动态生成，提升阀线圈与限位独立常驻显示）
 pub fn render_schematic(
     frame: Option<&DecodedFrame>,
     table: &BmsPointTable,
     timing: &TimingStats,
     status_line: &str,
+    connected: bool,
     cx: &mut Context<PulseScopeApp>,
-) -> impl IntoElement {
+) -> AnyElement {
     let Some(frame) = frame else {
-        return div()
-            .id("schematic-empty")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.0))
-            .items_center()
-            .justify_center()
-            .p_6()
-            .rounded_lg()
-            .bg(rgb(0x111827))
-            .border_1()
-            .border_color(rgb(0x1f2937))
-            .gap_3()
-            .child(div().text_sm().font_semibold().child("第一步：导入点位表"))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x94a3b8))
-                    .child("导入任意项目 Excel 点位表后，界面会自动按实际箱数、阀数、在线/离线模式与模拟量生成视图。"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .pt_1()
-                    .child(
-                        dark_btn("empty-import", "导入 Excel 点表 (.xlsx)", BtnStyle::Primary)
-                            .px_4()
-                            .py_1p5()
-                            .on_click(cx.listener(|this, _, _, cx| this.import_excel(cx))),
-                    )
-                    .child(
-                        dark_btn("empty-export", "导出标准模板 (.xlsx)", BtnStyle::Normal)
-                            .px_4()
-                            .py_1p5()
-                            .on_click(cx.listener(|this, _, _, cx| this.export_excel(cx))),
-                    ),
-            )
-            .child(div().text_xs().text_color(rgb(0x64748b)).child(status_line.to_string()));
+        return render_empty_schematic(status_line, connected, cx).into_any_element();
     };
 
     // 顶部工艺模拟量 + 提升阀常驻状态栏（线圈与限位严格独立展示）
@@ -399,6 +661,13 @@ pub fn render_schematic(
         .pt_2()
         .overflow_y_scroll();
 
+    if !table.group_options.is_empty()
+        && table.enabled_groups.len() >= table.group_options.len()
+        && table.views.first().map(|v| !v.groups.is_empty()).unwrap_or(false)
+    {
+        scroll_body = scroll_body.child(render_default_enabled_banner(cx));
+    }
+
     if !frame.anomalies.is_empty() {
         scroll_body = scroll_body.child(
             div()
@@ -416,35 +685,7 @@ pub fn render_schematic(
     }
 
     if frame.groups.is_empty() {
-        let mut empty_box = div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap_2()
-            .p_3()
-            .rounded_md()
-            .bg(rgb(0x0b0f17))
-            .text_xs()
-            .text_color(rgb(0x94a3b8))
-            .child(if table.group_options.is_empty() {
-                "当前点表未包含箱体/脉冲阀点位，上方与下方将实时展示已解析的模拟量与寄存器状态。".to_string()
-            } else {
-                format!(
-                    "点表列出了 {} 组候选点位，但尚未勾选实际使用的分组。点表只是全部点位清单，不一定都投用；请到右侧「点表」中勾选。",
-                    table.group_options.len()
-                )
-            });
-        if !table.group_options.is_empty() {
-            empty_box = empty_box.child(
-                dark_btn("empty-open-pt", "打开点表勾选使用分组", BtnStyle::Primary)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_drawer = true;
-                        this.right_tab = crate::ui::RightTab::PointTable;
-                        cx.notify();
-                    })),
-            );
-        }
-        scroll_body = scroll_body.child(empty_box);
+        scroll_body = scroll_body.child(render_point_table_guide(table, connected, cx));
     }
 
     for group in &frame.groups {
@@ -498,7 +739,7 @@ pub fn render_schematic(
             let mut v_strip = div().flex().flex_row().flex_wrap().items_start().gap_1();
             for v_idx in 0..valve_count {
                 let v_num = (v_idx + 1) as u16;
-                let firing = group.active_pulse_val == v_num && group.active_ch_num > 0;
+                let firing = group.active_pulse_vals.contains(&v_num);
                 v_strip = v_strip.child(
                     div()
                         .w(px(44.0))
@@ -716,11 +957,7 @@ pub fn render_schematic(
         scroll_body = scroll_body.child(g_box);
     }
 
-    if !frame.groups.is_empty() {
-        scroll_body = scroll_body.child(render_timing_strip(timing, frame.is_preview));
-    }
-
-    div()
+    let mut panel = div()
         .id("schematic-panel")
         .flex()
         .flex_col()
@@ -733,5 +970,19 @@ pub fn render_schematic(
         .border_color(rgb(0x1f2937))
         .overflow_hidden()
         .child(header)
-        .child(scroll_body)
+        .child(scroll_body);
+
+    // 时序统计固定为面板底栏，不随分组列表滚动
+    if !frame.groups.is_empty() {
+        panel = panel.child(
+            div()
+                .flex_shrink_0()
+                .pt_2()
+                .border_t_1()
+                .border_color(rgb(0x1e293b))
+                .child(render_timing_strip(timing, frame.is_preview)),
+        );
+    }
+
+    panel.into_any_element()
 }

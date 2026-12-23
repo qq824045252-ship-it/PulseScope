@@ -341,7 +341,10 @@ pub fn parse_bms_matrix(matrix: &[Vec<String>], source_name: String) -> Result<B
 }
 
 /// 根据实际解析出的点位，动态组装单一数据驱动视图（不预设任何自带视图/配置）
-fn build_dynamic_views(table: &mut BmsPointTable, generic_ch_bitmap: BTreeMap<u16, BitBinding>) {
+///
+/// 该函数同时被 Excel 导入解析 (`parse_bms_matrix`) 与手动公共配置构建
+/// (`point_config::CommonConfig::to_table`) 共用，保证两条路径生成完全一致的点表结构。
+pub fn build_dynamic_views(table: &mut BmsPointTable, generic_ch_bitmap: BTreeMap<u16, BitBinding>) {
     table.views.clear();
     table.group_options.clear();
 
@@ -395,10 +398,15 @@ fn build_dynamic_views(table: &mut BmsPointTable, generic_ch_bitmap: BTreeMap<u1
         });
     }
 
-    // 箱体序号候选分组（A/B 各自独立的脉冲阀序号，不跨组借用）
+    // 箱体序号候选分组（A/B 各自独立的脉冲阀序号，不跨组借用；
+    // 若点表未提供序号脉冲阀，则回退为实际信号里的共用脉冲阀 Bitmap）
     if let Some(ca) = &table.chamber_a_idx {
         let (p_src, m) = match &table.pulse_a_idx {
             Some(pa) => (PulseSource::SharedIndex(pa.clone()), pa.max_val.max(1)),
+            None if !table.pulse_bitmap.is_empty() => {
+                let m = table.pulse_bitmap.keys().copied().max().unwrap_or(1);
+                (PulseSource::SharedBitmap(table.pulse_bitmap.clone()), m)
+            }
             None => (PulseSource::None, 0),
         };
         let n = ca.max_val.max(1);
@@ -416,6 +424,10 @@ fn build_dynamic_views(table: &mut BmsPointTable, generic_ch_bitmap: BTreeMap<u1
     if let Some(cb) = &table.chamber_b_idx {
         let (p_src, m) = match &table.pulse_b_idx {
             Some(pb) => (PulseSource::SharedIndex(pb.clone()), pb.max_val.max(1)),
+            None if !table.pulse_bitmap.is_empty() => {
+                let m = table.pulse_bitmap.keys().copied().max().unwrap_or(1);
+                (PulseSource::SharedBitmap(table.pulse_bitmap.clone()), m)
+            }
             None => (PulseSource::None, 0),
         };
         let n = cb.max_val.max(1);
@@ -431,7 +443,7 @@ fn build_dynamic_views(table: &mut BmsPointTable, generic_ch_bitmap: BTreeMap<u1
         });
     }
 
-    // 箱体 Bitmap 候选分组（没有配套脉冲阀点位时不关联脉冲阀）
+    // 箱体 Bitmap 候选分组（没有配套脉冲阀点位时不关联脉冲阀，不凭空借用不相关的 Bitmap）
     if !table.left_ch_bitmap.is_empty() {
         let n = table.left_ch_bitmap.keys().copied().max().unwrap_or(1);
         table.group_options.push(GroupOption {
@@ -593,6 +605,37 @@ impl BmsPointTable {
                 if !any_on && !has_other {
                     self.enabled_groups.remove("poppet");
                 }
+            }
+        }
+        self.refresh_dynamic_views();
+    }
+
+    /// 根据当前点表重置实际使用分组 / 信号 / 模拟量的默认勾选状态。
+    ///
+    /// 默认全部启用（`enable_all_groups = true`）：导入标准表或手动配置应用后，
+    /// 识别出的全部分组、线圈信号与模拟量都会立即参与监控与波形，
+    /// 现场不用的分组再由用户在诊断抽屉「点表」中关闭。
+    pub fn reset_selection(&mut self, enable_all_groups: bool) {
+        self.enabled_groups.clear();
+        self.enabled_signals.clear();
+        self.enabled_analogs.clear();
+        if enable_all_groups {
+            let keys: Vec<String> = self
+                .group_options
+                .iter()
+                .map(|opt| opt.key.clone())
+                .collect();
+            for key in keys {
+                self.enabled_groups.insert(key);
+            }
+            if !self.poppet_coil_on.is_empty() {
+                self.enabled_signals.insert("poppet_on".into());
+            }
+            if !self.poppet_coil_off.is_empty() {
+                self.enabled_signals.insert("poppet_off".into());
+            }
+            for a in &self.analogs {
+                self.enabled_analogs.insert(a.addr);
             }
         }
         self.refresh_dynamic_views();

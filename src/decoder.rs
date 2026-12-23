@@ -315,6 +315,7 @@ fn decode_group(
             }
 
             let mut active_pulse_val = 0;
+            let mut active_pulse_vals: Vec<u16> = Vec::new();
             let mut pulse_mismatch = false;
 
             if let PulseSource::MatrixBitmap(map) = &spec.pulse_source {
@@ -322,6 +323,9 @@ fn decode_group(
                     for vl in &mut ch.valves {
                         if read_bit(regs, map.get(&(ch.num, vl.num))) {
                             vl.firing = true;
+                            if !active_pulse_vals.contains(&vl.num) {
+                                active_pulse_vals.push(vl.num);
+                            }
                             if active_pulse_val == 0 {
                                 active_pulse_val = vl.num;
                             }
@@ -333,14 +337,21 @@ fn decode_group(
                     }
                 }
             } else if !shared_active_valves.is_empty() && down_chambers.is_empty() {
+                active_pulse_vals = shared_active_valves.clone();
                 active_pulse_val = shared_active_valves[0];
                 pulse_mismatch = true;
                 let expect_lbl = if has_limit { "关到位" } else { "得电" };
+                let labels = shared_active_valves
+                    .iter()
+                    .map(|v| format!("V{}", v))
+                    .collect::<Vec<_>>()
+                    .join("+");
                 anomalies.push(format!(
-                    "{} 脉冲阀 V{} 动作，但无提升阀处于{}态",
-                    spec.name, active_pulse_val, expect_lbl
+                    "{} 脉冲阀 {} 动作，但无提升阀处于{}态",
+                    spec.name, labels, expect_lbl
                 ));
             } else {
+                active_pulse_vals = shared_active_valves.clone();
                 for &c in &down_chambers {
                     for &v in &shared_active_valves {
                         if let Some(ch) = chambers.get_mut((c - 1) as usize) {
@@ -354,6 +365,8 @@ fn decode_group(
                     }
                 }
             }
+            active_pulse_vals.sort_unstable();
+            active_pulse_vals.dedup();
 
             GroupSnapshot {
                 name: spec.name.clone(),
@@ -381,6 +394,7 @@ fn decode_group(
                 cmd_up_ch,
                 has_conflict,
                 active_pulse_val,
+                active_pulse_vals,
                 pulse_mismatch,
             }
         }
@@ -393,6 +407,7 @@ fn decode_group(
 
             let mut active_ch_num = 0;
             let mut active_pulse_val = 0;
+            let mut active_pulse_vals: Vec<u16> = Vec::new();
             let mut chambers = Vec::with_capacity(n as usize);
 
             for c in 1..=n {
@@ -406,8 +421,13 @@ fn decode_group(
                             PulseSource::MatrixBitmap(pm) => read_bit(regs, pm.get(&(c, v))),
                             _ => is_act && shared_active_valves.contains(&v),
                         };
-                        if firing && active_pulse_val == 0 {
-                            active_pulse_val = v;
+                        if firing {
+                            if !active_pulse_vals.contains(&v) {
+                                active_pulse_vals.push(v);
+                            }
+                            if active_pulse_val == 0 {
+                                active_pulse_val = v;
+                            }
                         }
                         ValveSnapshot {
                             num: v,
@@ -431,6 +451,11 @@ fn decode_group(
                     active_online: is_act,
                     valves,
                 });
+            }
+            // 共用脉冲阀（Bitmap / 序号）直接按实际信号取值，不依赖箱体是否在动作态
+            if !matches!(spec.pulse_source, PulseSource::MatrixBitmap(_)) {
+                active_pulse_vals = shared_active_valves.clone();
+                active_pulse_val = active_pulse_vals.first().copied().unwrap_or(0);
             }
 
             GroupSnapshot {
@@ -459,6 +484,7 @@ fn decode_group(
                 cmd_up_ch: 0,
                 has_conflict: false,
                 active_pulse_val,
+                active_pulse_vals,
                 pulse_mismatch: false,
             }
         }
@@ -466,6 +492,7 @@ fn decode_group(
             mark_reg(cb.addr, &format!("{} · 箱体号", spec.name), false);
             let active_ch = regs.get(&cb.addr).copied().unwrap_or(0);
             let mut active_pulse_val = 0;
+            let mut active_pulse_vals: Vec<u16> = Vec::new();
             let mut chambers = Vec::with_capacity(n as usize);
 
             for c in 1..=n {
@@ -473,9 +500,6 @@ fn decode_group(
                 let valves = (1..=m)
                     .map(|v| {
                         let firing = is_act && shared_active_valves.contains(&v);
-                        if firing && active_pulse_val == 0 {
-                            active_pulse_val = v;
-                        }
                         ValveSnapshot {
                             num: v,
                             firing,
@@ -497,6 +521,11 @@ fn decode_group(
                     active_online: is_act,
                     valves,
                 });
+            }
+            // 序号脉冲阀（1-2-3-4-5 / 1-0-2-0...）直接按实际寄存器值取值，不依赖箱体号是否同时在动作
+            if !matches!(spec.pulse_source, PulseSource::MatrixBitmap(_)) {
+                active_pulse_vals = shared_active_valves.clone();
+                active_pulse_val = active_pulse_vals.first().copied().unwrap_or(0);
             }
 
             GroupSnapshot {
@@ -525,8 +554,122 @@ fn decode_group(
                 cmd_up_ch: 0,
                 has_conflict: false,
                 active_pulse_val,
+                active_pulse_vals,
                 pulse_mismatch: false,
             }
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::excel::parse_bms_matrix;
+    use crate::model::RegisterMap;
+
+    fn table_with_index_pulse() -> BmsPointTable {
+        let rows = vec![
+            vec!["箱体号A（1～2）".into(), "Int".into(), "40009".into(), "".into()],
+            vec!["脉冲阀A号（1～5）".into(), "Int".into(), "40015".into(), "".into()],
+        ];
+        let mut tbl = parse_bms_matrix(&rows, "index.xlsx".into()).unwrap();
+        tbl.set_group_enabled("index-a", true);
+        tbl
+    }
+
+    fn table_with_poppet_and_bitmap_pulse() -> BmsPointTable {
+        let rows = vec![
+            vec!["提升阀1得电".into(), "Bool".into(), "40020:0".into(), "".into()],
+            vec!["提升阀1失电".into(), "Bool".into(), "40021:0".into(), "".into()],
+            vec!["脉冲阀 1".into(), "Bool".into(), "40028:0".into(), "".into()],
+            vec!["脉冲阀 2".into(), "Bool".into(), "40028:1".into(), "".into()],
+            vec!["脉冲阀 3".into(), "Bool".into(), "40028:2".into(), "".into()],
+        ];
+        let mut tbl = parse_bms_matrix(&rows, "bitmap.xlsx".into()).unwrap();
+        tbl.set_group_enabled("poppet", true);
+        tbl
+    }
+
+    fn decode_one(table: &BmsPointTable, regs: &RegisterMap) -> GroupSnapshot {
+        let f = decode_frame(table, 0, regs, regs, 1);
+        assert_eq!(f.groups.len(), 1);
+        f.groups[0].clone()
+    }
+
+    #[test]
+    fn test_index_pulse_continuous_and_with_pause() {
+        let table = table_with_index_pulse();
+        let mut regs = RegisterMap::new();
+        regs.insert(40009, 1);
+        // 情况1: 1-2-3-4-5 中间不停顿
+        for v in 1..=5u16 {
+            regs.insert(40015, v);
+            let g = decode_one(&table, &regs);
+            assert_eq!(g.active_pulse_val, v);
+            assert_eq!(g.active_pulse_vals, vec![v]);
+        }
+        // 情况2: 1-0-2-0-3-0-4-0-5
+        for (v, expect) in [(1, vec![1]), (0, vec![]), (2, vec![2]), (0, vec![]), (5, vec![5])] {
+            regs.insert(40015, v);
+            let g = decode_one(&table, &regs);
+            assert_eq!(g.active_pulse_val, v);
+            assert_eq!(g.active_pulse_vals, expect);
+        }
+    }
+
+    #[test]
+    fn test_index_pulse_visible_without_chamber_index() {
+        let table = table_with_index_pulse();
+        let mut regs = RegisterMap::new();
+        regs.insert(40009, 0); // 箱体号未给出
+        regs.insert(40015, 3);
+        let g = decode_one(&table, &regs);
+        assert_eq!(g.active_pulse_val, 3, "脉冲阀号必须按实际寄存器值显示");
+        assert_eq!(g.active_pulse_vals, vec![3]);
+    }
+
+    #[test]
+    fn test_bitmap_pulse_continuous_pause_and_multi_bits() {
+        let table = table_with_poppet_and_bitmap_pulse();
+        let mut regs = RegisterMap::new();
+        regs.insert(40020, 1); // 1#箱得电
+        regs.insert(40021, 0);
+        // Bitmap 单步无停顿：1 -> 2 -> 3
+        for v in 1..=3u16 {
+            regs.insert(40028, 1u16 << (v - 1));
+            let g = decode_one(&table, &regs);
+            assert_eq!(g.active_pulse_val, v);
+            assert_eq!(g.active_pulse_vals, vec![v]);
+        }
+        // Bitmap 有停顿：拍 0 无置位
+        regs.insert(40028, 0);
+        let g = decode_one(&table, &regs);
+        assert!(g.active_pulse_vals.is_empty());
+        // 同一拍多位为 1：两个阀都要保留
+        regs.insert(40028, 0b101);
+        let g = decode_one(&table, &regs);
+        assert_eq!(g.active_pulse_vals, vec![1, 3]);
+    }
+
+    #[test]
+    fn test_index_chamber_falls_back_to_bitmap_pulse() {
+        // 点表只有箱体号 A + 脉冲阀 Bitmap（无提升阀、无序号脉冲阀）：
+        // A 列箱体分组也必须直接展示 Bitmap 脉冲阀实际信号
+        let rows = vec![
+            vec!["箱体号A（1～2）".into(), "Int".into(), "40009".into(), "".into()],
+            vec!["脉冲阀 1".into(), "Bool".into(), "40028:0".into(), "".into()],
+            vec!["脉冲阀 2".into(), "Bool".into(), "40028:1".into(), "".into()],
+            vec!["脉冲阀 3".into(), "Bool".into(), "40028:2".into(), "".into()],
+        ];
+        let mut tbl = parse_bms_matrix(&rows, "ch_a_bitmap.xlsx".into()).unwrap();
+        tbl.set_group_enabled("index-a", true);
+        let mut regs = RegisterMap::new();
+        regs.insert(40009, 1); // 1#箱在线
+        regs.insert(40028, 0b010); // 2#脉冲阀置位
+        let g = decode_one(&tbl, &regs);
+        assert_eq!(g.active_pulse_val, 2);
+        assert_eq!(g.active_pulse_vals, vec![2]);
+        assert!(g.chambers[0].valves[1].firing);
+    }
+}
+

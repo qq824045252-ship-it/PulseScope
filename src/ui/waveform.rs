@@ -6,8 +6,8 @@ use gpui_kit::base::StyledExt;
 use gpui_kit::*;
 
 use crate::history::HistoryRing;
-use crate::model::{BitBinding, BmsPointTable, DecodedFrame};
-use crate::ui::{BtnStyle, PulseScopeApp, dark_btn};
+use crate::model::{BitBinding, BmsPointTable, ChamberSource, DecodedFrame, GroupSnapshot};
+use crate::ui::{BtnStyle, ICON_DISABLE_SVG, ICON_FOLD_SVG, PulseScopeApp, dark_btn};
 
 const ANALOG_COLORS: [u32; 6] = [0xf59e0b, 0x34d399, 0x818cf8, 0x38bdf8, 0xf472b6, 0xa78bfa];
 const MAX_ANALOG_TRACKS: usize = 6;
@@ -49,6 +49,55 @@ struct TrackDef {
     is_analog: bool,
     live_text: String,
     kind: TrackKind,
+    /// 点击「不启用」时执行的动作，与右侧诊断抽屉「点表」取消勾选完全一致
+    disable: Option<DisableAction>,
+}
+
+/// 波形轨「不启用」按钮对应的点表取消勾选动作
+#[derive(Clone)]
+pub enum DisableAction {
+    /// 取消勾选某个模拟量信号
+    Analog(u16),
+    /// 取消勾选提升阀线圈信号（poppet_on / poppet_off）
+    Signal(&'static str),
+    /// 取消勾选某个分组（提升阀 / A列箱体 / B列箱体 / 左岸 / 右岸 / 箱体）
+    Group(String),
+}
+
+/// 当前视图实际生效的分组候选 key（顺序与 `BmsPointTable::refresh_dynamic_views` 生成的视图分组一致）
+fn enabled_group_keys(table: &BmsPointTable) -> Vec<String> {
+    let mut keys = Vec::new();
+    for opt in &table.group_options {
+        if !table.enabled_groups.contains(&opt.key) {
+            continue;
+        }
+        if opt.key == "poppet" {
+            // 与 refresh_dynamic_views 相同：线圈信号全部取消且无其他信号时该分组不生成
+            let has_any = match &opt.group.chamber_source {
+                ChamberSource::PoppetBitmap {
+                    coil_on,
+                    coil_off,
+                    limit_open,
+                    limit_close,
+                    cmd_down,
+                    cmd_up,
+                } => {
+                    (table.enabled_signals.contains("poppet_on") && !coil_on.is_empty())
+                        || (table.enabled_signals.contains("poppet_off") && !coil_off.is_empty())
+                        || !limit_open.is_empty()
+                        || !limit_close.is_empty()
+                        || !cmd_down.is_empty()
+                        || !cmd_up.is_empty()
+                }
+                _ => true,
+            };
+            if !has_any {
+                continue;
+            }
+        }
+        keys.push(opt.key.clone());
+    }
+    keys
 }
 
 /// 评估一对全局提升阀点位：(active_ch, all_rest_high, dropped_ch, any_conflict)
@@ -100,11 +149,12 @@ fn eval_global_pair(
     (active_ch, all_rest, dropped_ch, any_conflict)
 }
 
-fn build_tracks(_table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<TrackDef> {
+fn build_tracks(table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<TrackDef> {
     let Some(f) = schema else {
         return Vec::new();
     };
     let mut out = Vec::new();
+    let group_keys = enabled_group_keys(table);
 
     // 1. 模拟量轨
     for (idx, a) in f.analogs.iter().take(MAX_ANALOG_TRACKS).enumerate() {
@@ -120,12 +170,14 @@ fn build_tracks(_table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<Tr
                 a.val.to_string()
             },
             kind: TrackKind::Analog(idx),
+            disable: Some(DisableAction::Analog(a.addr)),
         });
     }
 
     // 2. 分组数字轨（严格按用户在点表中勾选的信号生成，不再额外添加全局提升阀轨）
     for (gi, g) in f.groups.iter().enumerate() {
         let short = g.name.split('·').next().unwrap_or(&g.name).trim();
+        let group_key = group_keys.get(gi).cloned();
         if g.is_offline {
             if g.has_coil_on {
                 out.push(TrackDef {
@@ -143,6 +195,7 @@ fn build_tracks(_table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<Tr
                         "未得电".into()
                     },
                     kind: TrackKind::GroupCoilOn(gi),
+                    disable: Some(DisableAction::Signal("poppet_on")),
                 });
             }
             if g.has_coil_off {
@@ -161,6 +214,7 @@ fn build_tracks(_table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<Tr
                         format!("{}#失电降", g.coil_off_dropped_ch)
                     },
                     kind: TrackKind::GroupCoilOff(gi),
+                    disable: Some(DisableAction::Signal("poppet_off")),
                 });
             }
             if g.has_limit_close {
@@ -179,6 +233,7 @@ fn build_tracks(_table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<Tr
                         "未关".into()
                     },
                     kind: TrackKind::GroupLimitClose(gi),
+                    disable: group_key.clone().map(DisableAction::Group),
                 });
             }
             if g.has_limit_open {
@@ -197,6 +252,7 @@ fn build_tracks(_table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<Tr
                         format!("{}#离开", g.limit_open_dropped_ch)
                     },
                     kind: TrackKind::GroupLimitOpen(gi),
+                    disable: group_key.clone().map(DisableAction::Group),
                 });
             }
             if g.has_cmd_down {
@@ -211,6 +267,7 @@ fn build_tracks(_table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<Tr
                         "0".into()
                     },
                     kind: TrackKind::GroupCmdDown(gi),
+                    disable: group_key.clone().map(DisableAction::Group),
                 });
             }
             if g.has_cmd_up {
@@ -225,6 +282,7 @@ fn build_tracks(_table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<Tr
                         "0".into()
                     },
                     kind: TrackKind::GroupCmdUp(gi),
+                    disable: group_key.clone().map(DisableAction::Group),
                 });
             }
         } else {
@@ -241,6 +299,7 @@ fn build_tracks(_table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<Tr
                     "空闲".into()
                 },
                 kind: TrackKind::GroupChamberBus(gi),
+                disable: group_key.clone().map(DisableAction::Group),
             });
         }
         let has_pulse = g
@@ -261,12 +320,22 @@ fn build_tracks(_table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<Tr
                 is_analog: false,
                 live_text: if f.is_preview {
                     "--".into()
+                } else if !g.active_pulse_vals.is_empty() {
+                    format!(
+                        "V{}",
+                        g.active_pulse_vals
+                            .iter()
+                            .map(|v| v.to_string())
+                            .collect::<Vec<_>>()
+                            .join("+")
+                    )
                 } else if g.active_pulse_val > 0 {
                     format!("V{}", g.active_pulse_val)
                 } else {
                     "无".into()
                 },
                 kind: TrackKind::GroupPulse(gi),
+                disable: group_key.clone().map(DisableAction::Group),
             });
         }
     }
@@ -350,6 +419,92 @@ fn collect_off_segments(
     segs
 }
 
+/// 取某分组在某一拍的全部动作脉冲阀号（严格按实际信号，不依赖箱体状态）
+fn pulse_vals_of(g: &GroupSnapshot) -> Vec<u16> {
+    if !g.active_pulse_vals.is_empty() {
+        g.active_pulse_vals.clone()
+    } else if g.active_pulse_val > 0 {
+        vec![g.active_pulse_val]
+    } else {
+        Vec::new()
+    }
+}
+/// 轨道行内的小号幽灵图标按钮（无边框，悬停高亮）
+fn track_icon_btn(
+    id: impl Into<ElementId>,
+    icon_svg: &'static [u8],
+    tip: &'static str,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .w(px(20.0))
+        .h(px(20.0))
+        .rounded_sm()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(0x1e293b)))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+        })
+        .child(svg().data(icon_svg).size(px(12.0)).text_color(rgb(0x64748b)))
+}
+
+/// 同拍多阀上下叠加的绘制顺序：阀号大的在上、小的在下（低位阀靠底，高位阀靠顶）。
+fn pulse_stack_order(vals: &[u16]) -> Vec<u16> {
+    let mut v = vals.to_vec();
+    v.sort_unstable_by(|a, b| b.cmp(a));
+    v
+}
+
+/// 当前可见拍内某脉冲阀轨的最大同拍动作阀数（至少为 1）。
+fn pulse_track_max_sim(frames: &[DecodedFrame], gi: usize) -> usize {
+    frames
+        .iter()
+        .filter_map(|f| f.groups.get(gi))
+        .map(|g| pulse_vals_of(g).len())
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// 脉冲阀轨内单条阀带的固定高度：可用轨高按该轨最大同拍动作阀数等分。
+///
+/// 每条阀带高度恒定，同拍 n 个阀上下叠加后的总块高为 `n * band_h`，
+/// 因此 3 个阀同拍动作的块高明显大于 2 个阀（不再都撑满整轨）。
+fn pulse_band_height(track_h: f32, max_sim: usize) -> f32 {
+    let avail_h = (track_h - 6.0).max(4.0);
+    avail_h / max_sim.max(1) as f32
+}
+
+/// 同拍 n 个阀上下叠加时，第 i 条阀带（0 = 最上层）的顶部 y 坐标（相对轨顶）。
+///
+/// 所有块统一从轨底边对齐向上生长：块底固定在 `track_h - 3.0`，
+/// 因此 2 阀块与 3 阀块底边齐平，3 阀块向上多出一层。
+fn pulse_band_top(track_h: f32, band_h: f32, n: usize, i: usize) -> f32 {
+    track_h - 3.0 - band_h * (n.saturating_sub(i)) as f32
+}
+
+/// 各轨高度（像素）：脉冲阀轨在存在同拍多阀（Bitmap 多位同时置位）时按最大同时动作阀数加权，
+/// 为上下叠加的每条固定高度阀带预留可读空间；其余轨等分剩余高度。
+fn track_heights(tracks: &[TrackDef], frames: &[DecodedFrame], plot_h: f32) -> Vec<f32> {
+    let gap = 4.0f32;
+    let total_tracks = tracks.len().max(1);
+    let avail_h = (plot_h - gap * (total_tracks as f32 + 1.0)).max(40.0);
+    let weights: Vec<f32> = tracks
+        .iter()
+        .map(|t| match &t.kind {
+            TrackKind::GroupPulse(gi) => (pulse_track_max_sim(frames, *gi) as f32 * 0.8).max(1.0),
+            _ => 1.0,
+        })
+        .collect();
+    let sum: f32 = weights.iter().sum::<f32>().max(0.001);
+    let unit = avail_h / sum;
+    weights.iter().map(|w| unit * w).collect()
+}
+
 /// 在波形画布上方用绝对像素坐标渲染总线块居中文字标签（箱#11 / #11），与 paint_tracks 几何完全一致
 fn build_bus_label_overlay(
     tracks: &[TrackDef],
@@ -372,78 +527,85 @@ fn build_bus_label_overlay(
 
     let step_x = plot_w / slots.max(1) as f32;
     let start_slot = slots.saturating_sub(frames.len());
-    let total_tracks = tracks.len().max(1);
     let gap = 4.0f32;
-    let avail_h = (plot_h - gap * (total_tracks as f32 + 1.0)).max(40.0);
-    let track_h = avail_h / total_tracks as f32;
+    let heights = track_heights(tracks, frames, plot_h);
 
     for (ti, t) in tracks.iter().enumerate() {
-        let cur_y = gap + (ti as f32) * (track_h + gap);
+        let track_h = heights[ti];
+        let cur_y = gap + heights[..ti].iter().sum::<f32>() + gap * ti as f32;
 
-        // 脉冲阀轨：在每段喷吹柱顶部标注 Vn
+        // 脉冲阀轨：
+        // - 柱宽统一为整拍宽度，相邻拍首尾相接（无间隔切换自然连成一片），只有停顿拍才留空隙；
+        // - Bitmap 同拍多阀上下叠加：每个阀占一条整宽横带，各自居中标注自己的阀号；
+        // - 每条横带高度固定（轨高 / 最大同拍阀数），总块高随动作阀数线性增长；
+        // - 叠放顺序：阀号大的在上、阀号小的在下（低位阀靠底，高位阀靠顶）；
+        // - 同一阀连续多拍合并为一个区段，只标一次阀号，保证数字清晰可读。
         if let TrackKind::GroupPulse(gi) = &t.kind {
             let gi = *gi;
-            let mut idx = 0usize;
-            while idx < frames.len() {
-                let v = frames
+            let vals_at = |idx: usize| -> Vec<u16> {
+                frames
                     .get(idx)
                     .and_then(|f| f.groups.get(gi))
-                    .map(|g| g.active_pulse_val)
-                    .unwrap_or(0);
-                if v == 0 {
+                    .map(pulse_vals_of)
+                    .unwrap_or_default()
+            };
+            let max_sim = pulse_track_max_sim(frames, gi);
+            let band_h = pulse_band_height(track_h, max_sim);
+            let mut idx = 0usize;
+            while idx < frames.len() {
+                let vals = vals_at(idx);
+                if vals.is_empty() {
                     idx += 1;
                     continue;
                 }
                 let start = idx;
-                while idx < frames.len() {
-                    let cur = frames
-                        .get(idx)
-                        .and_then(|f| f.groups.get(gi))
-                        .map(|g| g.active_pulse_val)
-                        .unwrap_or(0);
-                    if cur != v {
-                        break;
-                    }
+                while idx < frames.len() && vals_at(idx) == vals {
                     idx += 1;
                 }
                 let end = idx;
                 let seg_x = 4.0 + step_x * (start_slot + start) as f32;
                 let seg_w = step_x * (end - start) as f32;
-                let max_v = frames
-                    .last()
-                    .and_then(|f| f.groups.get(gi))
-                    .and_then(|g| g.chambers.first())
-                    .map(|c| c.valves.len().max(1) as f32)
-                    .unwrap_or(1.0);
-                let norm = (v as f32 / max_v).clamp(0.18, 1.0);
-                let bh = (track_h - 6.0) * norm;
-                let bar_top = cur_y + track_h - 2.0 - bh;
                 let mismatch = frames
                     .get(start)
                     .and_then(|f| f.groups.get(gi))
                     .map(|g| g.pulse_mismatch)
                     .unwrap_or(false);
-                let lw = (seg_w + 12.0).max(20.0);
-                let lx = (seg_x + (seg_w - lw) * 0.5).max(0.0);
-                overlay = overlay.child(
-                    div()
-                        .absolute()
-                        .left(px(lx))
-                        .top(px(bar_top + 1.0))
-                        .w(px(lw))
-                        .h(px(12.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(if mismatch {
-                            rgb(0xf8fafc)
-                        } else {
-                            rgb(0x020617)
-                        })
-                        .child(format!("V{}", v)),
-                );
+                let draw_vals = pulse_stack_order(&vals);
+                let n = draw_vals.len();
+                for (i, v) in draw_vals.iter().enumerate() {
+                    let lbl = format!("{}", v);
+                    let digits = lbl.len() as f32;
+                    // 字号同时受区段宽度与横带高度约束，保证数字完整落在块内；
+                    // 区段极窄（单拍）时允许略超出 1px，仍保持可读。
+                    let width_font = (seg_w + 2.0) / (digits * 0.62);
+                    let height_font = ((band_h - 1.0).max(4.0)) / 1.2;
+                    let font = width_font.min(height_font).clamp(5.0, 10.0);
+                    let line_h = font * 1.2;
+                    let text_w = digits * font * 0.62;
+                    let lw = seg_w.max(text_w);
+                    let lx = seg_x + (seg_w - lw) * 0.5;
+                    let band_top = cur_y + pulse_band_top(track_h, band_h, n, i);
+                    let label_top = band_top + (band_h - line_h) * 0.5;
+                    overlay = overlay.child(
+                        div()
+                            .absolute()
+                            .left(px(lx))
+                            .top(px(label_top))
+                            .w(px(lw))
+                            .h(px(line_h))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(font))
+                            .font_semibold()
+                            .text_color(if mismatch {
+                                rgb(0xf8fafc)
+                            } else {
+                                rgb(0x020617)
+                            })
+                            .child(lbl),
+                    );
+                }
             }
             continue;
         }
@@ -544,12 +706,14 @@ pub fn render_waveform(
     table: &BmsPointTable,
     preview: Option<&DecodedFrame>,
     window_slots: usize,
+    window_editing: bool,
+    window_input: &str,
     expanded: bool,
     folded_tracks: &BTreeSet<String>,
     hover_sample: Option<usize>,
     plot_rect: Rc<Cell<(f32, f32, f32)>>,
     cx: &mut Context<PulseScopeApp>,
-) -> impl IntoElement {
+) -> AnyElement {
     let total = history.frames.len();
     let skip = total.saturating_sub(window_slots);
     let visible_frames: Vec<DecodedFrame> = history.frames.iter().skip(skip).cloned().collect();
@@ -580,7 +744,11 @@ pub fn render_waveform(
         .map(format_frame_inspect)
         .unwrap_or_else(|| {
             if visible_frames.is_empty() {
-                "未采集波形 · 连接 PLC 后实时滚动".to_string()
+                if table.is_empty() {
+                    "未导入点表 · 连接后可导入 Excel 或手动配置公共点位".to_string()
+                } else {
+                    "未采集波形 · 连接 PLC 后实时滚动".to_string()
+                }
             } else {
                 format!(
                     "已采样 {} / {} 拍 · 显示 {}/{} 轨 · 悬停可精查对齐",
@@ -593,6 +761,9 @@ pub fn render_waveform(
         });
 
     let (_, cached_plot_w, cached_plot_h) = plot_rect.get();
+    // 左侧轨道标签行高与右侧画布轨道高度使用同一套 `track_heights` 计算，
+    // 保证脉冲阀轨加权变高时标签行与波形轨道逐行对齐（不会错位误点）。
+    let label_heights = track_heights(&visible_tracks, &visible_frames, cached_plot_h);
     let bus_overlay = build_bus_label_overlay(
         &visible_tracks,
         &visible_frames,
@@ -602,6 +773,7 @@ pub fn render_waveform(
         cached_plot_h,
     );
 
+    let show_empty_body = visible_frames.is_empty() && all_tracks.is_empty();
     let count_for_hover = visible_frames.len();
     let frames_for_paint = visible_frames;
     let tracks_for_paint = visible_tracks.clone();
@@ -617,12 +789,39 @@ pub fn render_waveform(
         px((140.0 + track_count * 22.0).clamp(380.0, 600.0))
     };
 
+    let inspect_for_empty = inspect_summary.clone();
     let mut controls = div()
         .flex()
         .flex_row()
         .items_center()
         .gap_1p5()
         .child(div().text_xs().text_color(rgb(0x38bdf8)).child(inspect_summary));
+
+    // 关闭 / 启动模拟量：与诊断抽屉「点表」中勾选 / 取消模拟量信号效果一致
+    let any_analog_enabled = table
+        .analogs
+        .iter()
+        .any(|a| table.enabled_analogs.contains(&a.addr));
+    if !table.analogs.is_empty() {
+        controls = controls.child(
+            dark_btn(
+                "wave-toggle-analogs",
+                if any_analog_enabled {
+                    "关闭模拟量"
+                } else {
+                    "启动模拟量"
+                },
+                if any_analog_enabled {
+                    BtnStyle::Normal
+                } else {
+                    BtnStyle::Primary
+                },
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_all_analogs_enabled(!any_analog_enabled, cx);
+            })),
+        );
+    }
 
     if !analog_keys.is_empty() {
         let keys_clone = analog_keys.clone();
@@ -655,10 +854,62 @@ pub fn render_waveform(
         );
     }
 
+    // 时间轴窗口：点击可直接输入任意正整数拍数（不提供固定档位限制）
+    let win_display = if window_editing {
+        format!("{}|", window_input)
+    } else {
+        format!("{}拍", window_slots)
+    };
+    let win_border = if window_editing {
+        rgb(0x38bdf8)
+    } else {
+        rgb(0x334155)
+    };
+    let win_text_color = if window_editing {
+        rgb(0xf8fafc)
+    } else {
+        rgb(0xcbd5e1)
+    };
     controls = controls
         .child(
-            dark_btn("wave-win", format!("{}拍", window_slots), BtnStyle::Ghost)
-                .on_click(cx.listener(|this, _, _, cx| this.cycle_wave_window(cx))),
+            div()
+                .id("wave-win")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(0x0b1221))
+                .border_1()
+                .border_color(win_border)
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0x131f36)))
+                .tooltip(|window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(
+                        "时间轴窗口拍数：点击直接输入任意正整数（如 30 / 500 / 2000），Enter 确认，Esc 取消",
+                    )
+                    .build(window, cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.begin_wave_window_edit(cx);
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x64748b))
+                        .child("时间轴"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(win_text_color)
+                        .child(win_display),
+                ),
         )
         .child(
             dark_btn(
@@ -714,6 +965,12 @@ pub fn render_waveform(
                 )
                 .child(controls),
         );
+
+    if show_empty_body {
+        return panel
+            .child(render_waveform_empty_body(table, inspect_for_empty, cx))
+            .into_any_element();
+    }
 
     // 共用折叠栏：展示已折叠轨道的实时数值芯片，点击即可恢复展开
     if !folded_list.is_empty() {
@@ -781,7 +1038,7 @@ pub fn render_waveform(
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .w(px(210.0))
+        .w(px(260.0))
         .h_full()
         .py_1()
         .gap_1()
@@ -796,72 +1053,100 @@ pub fn render_waveform(
                 .justify_center()
                 .text_xs()
                 .text_color(rgb(0x64748b))
-                .child("待导入点表"),
+                .child(if table.is_empty() {
+                    "待连接 / 待配置"
+                } else {
+                    "待启用点位"
+                }),
         );
     } else {
         for (i, t) in visible_tracks.iter().enumerate() {
             let key = t.key.clone();
-            label_col = label_col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_hidden()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .px_1()
-                    .rounded_sm()
-                    .bg(rgb(0x0b1221))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .child(div().text_xs().text_color(t.color).child(t.label.clone()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x94a3b8))
-                                    .child(t.live_text.clone()),
-                            ),
+            let disable = t.disable.clone();
+            let row_h = label_heights.get(i).copied().unwrap_or(24.0).max(1.0);
+            let mut actions = div()
+                .flex()
+                .flex_row()
+                .flex_shrink_0()
+                .items_center()
+                .gap_0p5()
+                .child(
+                    track_icon_btn(
+                        ("fold-track", i),
+                        ICON_FOLD_SVG,
+                        "折叠该轨（收起到折叠栏）",
                     )
-                    .child(
-                        div()
-                            .id(("fold-track", i))
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(rgb(0x1e293b))
-                            .text_xs()
-                            .text_color(rgb(0x94a3b8))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x334155)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if visible_count > 1 {
-                                    this.folded_tracks.insert(key.clone());
-                                    cx.notify();
-                                }
-                            }))
-                            .child("折"),
-                    ),
-            );
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if visible_count > 1 {
+                            this.folded_tracks.insert(key.clone());
+                            cx.notify();
+                        }
+                    })),
+                );
+            if let Some(action) = disable {
+                actions = actions.child(
+                    track_icon_btn(
+                        ("disable-track", i),
+                        ICON_DISABLE_SVG,
+                        "不启用该轨（与诊断抽屉点表中取消勾选一致）",
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.disable_track(&action, cx);
+                    })),
+                );
+            }
+            let row = div()
+                .flex()
+                .flex_row()
+                .flex_shrink_0()
+                .h(px(row_h))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .px_1()
+                .rounded_sm()
+                .bg(rgb(0x0b1221))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.color)
+                                .truncate()
+                                .child(t.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(rgb(0x94a3b8))
+                                .child(t.live_text.clone()),
+                        ),
+                )
+                .child(actions);
+            label_col = label_col.child(row);
         }
     }
 
-    panel.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_stretch()
-            .flex_1()
-            .min_h(px(0.0))
-            .gap_2()
-            .child(label_col)
+    panel
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .flex_1()
+                .min_h(px(0.0))
+                .gap_2()
+                .child(label_col)
             .child(
                 div()
                     .id("wave-canvas-wrap")
@@ -911,6 +1196,111 @@ pub fn render_waveform(
                     .child(bus_overlay),
             ),
     )
+    .into_any_element()
+}
+
+/// 空波形状态占位图标（脉冲波形）
+const ICON_WAVE_PLACEHOLDER_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h4l2-7 4 14 2-7h8"/></svg>"##;
+
+/// 空波形状态主体：尚未采集且没有可用轨道时，用居中态替代左右分栏的空壳。
+fn render_waveform_empty_body(
+    table: &BmsPointTable,
+    inspect_summary: String,
+    cx: &mut Context<PulseScopeApp>,
+) -> impl IntoElement {
+    let table_empty = table.is_empty();
+    let (title, desc) = if table_empty {
+        (
+            "尚未配置点位",
+            "在顶部导入点表或配置公共点位后，模拟量与阀门时序将绘制在这里。",
+        )
+    } else {
+        (
+            "所有分组与模拟量均已关闭",
+            "在右上「诊断抽屉 → 点表」中重新启用需要的分组或模拟量，时序轨道会立即出现在这里。",
+        )
+    };
+
+    let mut body_col = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(44.0))
+                .h(px(44.0))
+                .rounded_full()
+                .bg(rgb(0x131f36))
+                .border_1()
+                .border_color(rgb(0x1e2d4a))
+                .child(
+                    svg()
+                        .data(ICON_WAVE_PLACEHOLDER_SVG)
+                        .size(px(22.0))
+                        .text_color(rgb(0x64748b)),
+                ),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .text_color(rgb(0xcbd5e1))
+                .child(title),
+        )
+        .child(
+            div()
+                .max_w(px(560.0))
+                .text_center()
+                .text_xs()
+                .text_color(rgb(0x94a3b8))
+                .child(desc),
+        );
+
+    if table_empty {
+        if !inspect_summary.is_empty() {
+            body_col = body_col.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x64748b))
+                    .child(inspect_summary),
+            );
+        }
+    } else {
+        body_col = body_col.child(
+            dark_btn("wave-open-pt", "打开诊断抽屉", BtnStyle::Primary).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.show_drawer = true;
+                    this.right_tab = crate::ui::RightTab::PointTable;
+                    this.pt_common_mode = false;
+                    this.editing_field = None;
+                    cx.notify();
+                },
+            )),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_row()
+        .items_stretch()
+        .flex_1()
+        .min_h(px(0.0))
+        .rounded_md()
+        .bg(rgb(0x090d16))
+        .border_1()
+        .border_color(rgb(0x131f36))
+        .overflow_hidden()
+        .px_4()
+        .py_3()
+        .child(body_col)
 }
 
 fn format_frame_inspect(f: &DecodedFrame) -> String {
@@ -931,7 +1321,22 @@ fn format_frame_inspect(f: &DecodedFrame) -> String {
                 .first()
                 .map(|c| !c.valves.is_empty())
                 .unwrap_or(false);
-            let pulse = if has_valves { format!("/V{}", g.active_pulse_val) } else { String::new() };
+            let pulse = if has_valves {
+                if !g.active_pulse_vals.is_empty() {
+                    format!(
+                        "/V{}",
+                        g.active_pulse_vals
+                            .iter()
+                            .map(|v| v.to_string())
+                            .collect::<Vec<_>>()
+                            .join("+")
+                    )
+                } else {
+                    format!("/V{}", g.active_pulse_val)
+                }
+            } else {
+                String::new()
+            };
             if g.is_offline {
                 let mut tags = Vec::new();
                 if g.has_coil_on || g.has_coil_off {
@@ -971,14 +1376,13 @@ fn paint_tracks(
 
     let step_x = plot_w / slots.max(1) as f32;
     let start_slot = slots.saturating_sub(frames.len());
-    let total_tracks = tracks.len().max(1);
+    let heights = track_heights(tracks, frames, f32::from(bounds.size.height));
 
     let gap = px(4.0);
-    let avail_h = (bounds.size.height - gap * (total_tracks as f32 + 1.0)).max(px(40.0));
-    let track_h = avail_h / total_tracks as f32;
     let mut cur_y = bounds.origin.y + gap;
 
-    for t in tracks {
+    for (ti, t) in tracks.iter().enumerate() {
+        let track_h = px(heights[ti]);
         match t.kind {
             TrackKind::Analog(ai) => {
                 let mut min_v = f32::MAX;
@@ -1224,27 +1628,105 @@ fn paint_tracks(
                     Bounds::new(point(plot_x, cur_y + track_h - px(1.0)), size(plot_w, px(1.0))),
                     rgb(0x1e293b),
                 ));
-                for (idx, f) in frames.iter().enumerate() {
-                    if let Some(g) = f.groups.get(gi) {
-                        if g.active_pulse_val > 0 {
-                            let max_v = g
-                                .chambers
-                                .first()
-                                .map(|c| c.valves.len().max(1) as f32)
-                                .unwrap_or(1.0);
-                            let norm = (g.active_pulse_val as f32 / max_v).clamp(0.18, 1.0);
-                            let bh = (track_h - px(6.0)) * norm;
-                            let by = cur_y + track_h - px(2.0) - bh;
-                            let x = plot_x + step_x * (start_slot + idx) as f32;
-                            let bw = (step_x - px(1.5)).max(px(2.0));
-                            let c = if g.pulse_mismatch {
-                                rgb(0xf43f5e)
-                            } else {
-                                rgb(0x38bdf8)
-                            };
-                            window.paint_quad(fill(Bounds::new(point(x, by), size(bw, bh)), c));
+                // 柱宽统一为整拍宽度，相邻拍首尾相接（无间隔切换自然连成一片），
+                // 只有停顿拍才留空隙；Bitmap 同拍多阀上下叠加，每条阀带高度固定，
+                // 总块高随同拍动作阀数线性增长；阀号大的叠在上方、阀号小的在下方；
+                // 所有块统一从轨底边对齐向上生长；相邻两个不同阀无停顿连续切换时，
+                // 在交界处画一条竖向虚线提示“连续无间隔”。
+                let max_sim = pulse_track_max_sim(frames, gi);
+                let band_h = px(pulse_band_height(f32::from(track_h), max_sim));
+                let mut idx = 0usize;
+                let mut prev_end: Option<usize> = None;
+                while idx < frames.len() {
+                    let vals = frames
+                        .get(idx)
+                        .and_then(|f| f.groups.get(gi))
+                        .map(pulse_vals_of)
+                        .unwrap_or_default();
+                    if vals.is_empty() {
+                        prev_end = None;
+                        idx += 1;
+                        continue;
+                    }
+                    let start = idx;
+                    while idx < frames.len() {
+                        let cur = frames
+                            .get(idx)
+                            .and_then(|f| f.groups.get(gi))
+                            .map(pulse_vals_of)
+                            .unwrap_or_default();
+                        if cur != vals {
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    let end = idx;
+                    let mismatch = frames
+                        .get(start)
+                        .and_then(|f| f.groups.get(gi))
+                        .map(|g| g.pulse_mismatch)
+                        .unwrap_or(false);
+                    let c = if mismatch {
+                        rgb(0xf43f5e)
+                    } else {
+                        rgb(0x38bdf8)
+                    };
+                    let x = plot_x + step_x * (start_slot + start) as f32;
+                    // 整拍宽度 + 0.5px 重叠：相邻区段无间隙拼接，切换处自然连在一起
+                    let run_w = (step_x * (end - start) as f32 + px(0.5)).max(px(1.5));
+                    let draw_vals = pulse_stack_order(&vals);
+                    let n = draw_vals.len();
+                    // 块圆角：仅顶部两角圆角，底部贴轨底保持平直
+                    let radius = band_h.min(px(4.0));
+                    for i in 0..n {
+                        let band_top = cur_y + px(pulse_band_top(
+                            f32::from(track_h),
+                            f32::from(band_h),
+                            n,
+                            i,
+                        ));
+                        let mut q = fill(
+                            Bounds::new(point(x, band_top), size(run_w, band_h)),
+                            c,
+                        );
+                        if i == 0 {
+                            q = q.corner_radii(Corners {
+                                top_left: radius,
+                                top_right: radius,
+                                bottom_right: px(0.0),
+                                bottom_left: px(0.0),
+                            });
+                        }
+                        window.paint_quad(q);
+                        // 同拍多阀叠加时，在相邻阀带之间画一条细分割线，便于区分各阀
+                        if i + 1 < n {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(x, band_top + band_h - px(1.0)),
+                                    size(run_w, px(1.0)),
+                                ),
+                                rgb(0x0284c7),
+                            ));
                         }
                     }
+                    // 与上一段首尾相接（中间无停顿拍）：在交界处画竖向虚线
+                    if prev_end == Some(start) {
+                        let dash = px(3.0);
+                        let gap_dash = px(2.0);
+                        let line_x = x;
+                        let top_y = cur_y + px(3.0);
+                        let bottom_y = cur_y + track_h - px(3.0);
+                        let mut dy = top_y;
+                        while dy < bottom_y {
+                            let seg_h = dash.min(bottom_y - dy);
+                            window.paint_quad(fill(
+                                Bounds::new(point(line_x, dy), size(px(1.0), seg_h)),
+                                rgb(0x0f172a),
+                            ));
+                            dy += dash + gap_dash;
+                        }
+                    }
+                    prev_end = Some(end);
                 }
             }
         }
@@ -1332,5 +1814,47 @@ fn paint_digital_track(
                 rgb(0x334155),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pulse_band_height, pulse_band_top, pulse_stack_order};
+
+    #[test]
+    fn test_pulse_stack_order_puts_higher_valve_on_top() {
+        assert_eq!(pulse_stack_order(&[1, 3, 4]), vec![4, 3, 1]);
+        assert_eq!(pulse_stack_order(&[1, 4]), vec![4, 1]);
+        assert_eq!(pulse_stack_order(&[2]), vec![2]);
+        assert!(pulse_stack_order(&[]).is_empty());
+    }
+
+    #[test]
+    fn test_pulse_band_height_scales_with_max_simultaneous_valves() {
+        let track_h = 50.0f32;
+        let h3 = pulse_band_height(track_h, 3);
+        let h2 = pulse_band_height(track_h, 2);
+        // 单条阀带高度固定，同拍 n 阀叠加总高 = n * band_h，随动作阀数线性增长
+        assert!((h3 - 44.0 / 3.0).abs() < 1e-4);
+        assert!((h2 - 22.0).abs() < 1e-4);
+        assert!(3.0 * h3 > 2.0 * h3);
+        assert!(2.0 * h2 > 2.0 * h3);
+    }
+
+    #[test]
+    fn test_pulse_bands_align_to_track_bottom() {
+        let track_h = 50.0f32;
+        let band_h = pulse_band_height(track_h, 3);
+        // 2 阀块与 3 阀块底边齐平（都贴轨底 3px 内边距），3 阀块向上多出一层
+        let top2 = pulse_band_top(track_h, band_h, 2, 0);
+        let bottom2 = top2 + 2.0 * band_h;
+        let top3 = pulse_band_top(track_h, band_h, 3, 0);
+        let bottom3 = top3 + 3.0 * band_h;
+        assert!((bottom2 - bottom3).abs() < 1e-4);
+        assert!((bottom3 - (track_h - 3.0)).abs() < 1e-4);
+        assert!(top3 < top2);
+        // 同一块内相邻阀带首尾相接
+        let second_top = pulse_band_top(track_h, band_h, 3, 1);
+        assert!((second_top - (top3 + band_h)).abs() < 1e-4);
     }
 }

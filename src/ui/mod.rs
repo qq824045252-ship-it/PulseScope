@@ -11,6 +11,7 @@ use gpui_kit::*;
 use tokio::sync::mpsc;
 
 use crate::ai_bridge::AiBridge;
+use crate::debug_entry::DebugEntry;
 use crate::decoder::preview_frame;
 use crate::excel::{export_bms_template_xlsx, load_bms_excel};
 use crate::history::HistoryRing;
@@ -18,6 +19,7 @@ use crate::model::{
     BmsPointTable, ConnState, LogFilter, SerialDataBits, SerialParity, SerialStopBits,
     SourceConfig,
 };
+use crate::point_config::CommonConfig;
 use crate::poller::{PollerCmd, PollerEvent, list_serial_ports, spawn_poller};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +43,12 @@ pub enum EditField {
     SlaveId,
     PollMs,
     TimeoutMs,
+    /// 公共配置项第 N 项的地址文本
+    CfgAddr(usize),
+    /// 公共配置项第 N 项的数量/范围文本
+    CfgSpan(usize),
+    /// 波形时间轴窗口拍数（可直接输入任意正整数，不限制预设）
+    WaveWindow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +92,54 @@ pub fn dark_btn(
         .child(label.into())
 }
 
+/// 上传（导入 Excel）图标 SVG（内联，无需额外资源包）
+pub const ICON_IMPORT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m17 8-5-5-5 5"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/></svg>"##;
+
+/// 下载（导出标准模板）图标 SVG
+pub const ICON_EXPORT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>"##;
+
+/// AI 诊断快照（导出 JSON 文件）图标 SVG
+pub const ICON_AI_SNAPSHOT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M12 18v-6"/><path d="m9 15 3 3 3-3"/></svg>"##;
+
+/// 折叠轨道图标 SVG（向上收起箭头）
+pub const ICON_FOLD_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>"##;
+
+/// 不启用轨道图标 SVG（圆圈斜杠 / 禁用）
+pub const ICON_DISABLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/></svg>"##;
+
+/// 纯图标按钮（带悬停提示），用于诊断抽屉顶部工具位
+pub fn icon_btn(
+    id: impl Into<ElementId>,
+    icon_svg: &'static [u8],
+    tip: &'static str,
+    style: BtnStyle,
+) -> Stateful<Div> {
+    let (bg, border, fg, hover_bg) = match style {
+        BtnStyle::Normal => (rgb(0x1e293b), rgb(0x334155), rgb(0xe2e8f0), rgb(0x334155)),
+        BtnStyle::Primary => (rgb(0x0284c7), rgb(0x38bdf8), rgb(0xf8fafc), rgb(0x0369a1)),
+        BtnStyle::Success => (rgb(0x065f46), rgb(0x10b981), rgb(0xd1fae5), rgb(0x047857)),
+        BtnStyle::Danger => (rgb(0x881337), rgb(0xf43f5e), rgb(0xfecdd3), rgb(0x9f1239)),
+        BtnStyle::Ghost => (rgb(0x0f172a), rgb(0x1e293b), rgb(0x94a3b8), rgb(0x1e293b)),
+    };
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(26.0))
+        .h(px(24.0))
+        .rounded_md()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+        })
+        .child(svg().data(icon_svg).size(px(14.0)).text_color(fg))
+}
+
 pub struct PulseScopeApp {
     pub focus_handle: FocusHandle,
     pub editing_field: Option<EditField>,
@@ -95,6 +151,8 @@ pub struct PulseScopeApp {
     pub paused: bool,
     pub allow_live_write: bool,
     pub wave_window: usize,
+    /// 时间轴窗口输入框文本（编辑态使用；非编辑态显示 wave_window）
+    pub wave_window_input: String,
     pub wave_expanded: bool,
     pub folded_tracks: BTreeSet<String>,
     pub hover_sample: Option<usize>,
@@ -104,6 +162,11 @@ pub struct PulseScopeApp {
     pub right_tab: RightTab,
     pub log_scroll_handle: ScrollHandle,
     pub show_conn_modal: bool,
+    // 点表页内切换：false = Excel 点位，true = 公共配置（不弹窗，均在诊断抽屉内）
+    pub pt_common_mode: bool,
+    // 导入配置与手动配置共用的公共配置项
+    pub manual_config: CommonConfig,
+    pub config_error: Option<String>,
     // 面向 AI 的本地结构化状态桥接 (http://127.0.0.1:18088/snapshot)
     pub ai_bridge: AiBridge,
     // 连接配置草稿
@@ -124,11 +187,35 @@ pub struct PulseScopeApp {
     pub cmd_tx: mpsc::UnboundedSender<PollerCmd>,
 }
 
-const WAVE_WINDOWS: [usize; 3] = [60, 120, 180];
 const BAUD_RATES: [u32; 6] = [4800, 9600, 19200, 38400, 57600, 115200];
 
+/// 解析时间轴窗口拍数输入：接受任意正整数（不限制固定档位/上限）
+pub fn parse_wave_window_input(raw: &str) -> Option<usize> {
+    let n = raw.trim().parse::<usize>().ok()?;
+    if n == 0 { None } else { Some(n) }
+}
+
 impl PulseScopeApp {
+    /// 仅刷新界面内状态（不发送 PollerCmd），供视图与单元测试共用。
+    pub fn apply_table_local(
+        &mut self,
+        next_table: BmsPointTable,
+        status_line: String,
+        sync_manual_config: bool,
+    ) {
+        if sync_manual_config {
+            self.manual_config = CommonConfig::from_table(&next_table);
+        }
+        self.config_error = None;
+        self.status_line = status_line;
+        self.table = next_table;
+        self.view_idx = 0;
+        self.history.clear_wave();
+        self.hover_sample = None;
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let debug_entry = DebugEntry::from_process();
         let table = BmsPointTable::default();
         let (cmd_tx, mut ev_rx) = spawn_poller(table.clone());
         let ai_bridge = AiBridge::start(18088);
@@ -184,7 +271,7 @@ impl PulseScopeApp {
         })
         .detach();
 
-        Self {
+        let mut app = Self {
             focus_handle: cx.focus_handle(),
             editing_field: None,
             table,
@@ -195,6 +282,7 @@ impl PulseScopeApp {
             paused: false,
             allow_live_write: false,
             wave_window: 120,
+            wave_window_input: String::new(),
             wave_expanded: false,
             folded_tracks: BTreeSet::new(),
             hover_sample: None,
@@ -203,6 +291,9 @@ impl PulseScopeApp {
             right_tab: RightTab::Registers,
             log_scroll_handle: ScrollHandle::new(),
             show_conn_modal: false,
+            pt_common_mode: false,
+            manual_config: CommonConfig::defaults(),
+            config_error: None,
             ai_bridge,
             proto: ConnProtocol::Tcp,
             tcp_host: "127.0.0.1".into(),
@@ -216,15 +307,76 @@ impl PulseScopeApp {
             poll_ms_str: "200".into(),
             timeout_ms_str: "1500".into(),
             serial_ports,
-            status_line: "请先导入 Excel 点表，再点右上「连接配置」联机 · AI 状态接口 127.0.0.1:18088/snapshot".into(),
+            status_line: "可先点右上「连接」连接设备，再导入 Excel 点表或手动配置公共点位 · AI 状态接口 127.0.0.1:18088/snapshot".into(),
             history: HistoryRing::new(300, 160),
             cmd_tx,
+        };
+        app.apply_debug_entry(debug_entry, cx);
+        app
+    }
+
+    /// 应用启动期调试入口（CLI 参数 / 环境变量）：自动导入点表、自动连接 Modbus TCP。
+    /// 供无文件对话框的自动化验证使用；未提供任何调试参数时不做任何事。
+    pub fn apply_debug_entry(&mut self, entry: DebugEntry, cx: &mut Context<Self>) {
+        if !entry.is_active() && entry.warnings.is_empty() {
+            return;
         }
+        let ts = || chrono::Local::now().format("%H:%M:%S%.3f").to_string();
+
+        for warn in &entry.warnings {
+            eprintln!("[PulseScope][debug] warning: {}", warn);
+            self.history.push_info(ts(), format!("! 调试入口参数无效: {}", warn));
+        }
+
+        if let Some(poll_ms) = entry.poll_ms {
+            self.poll_ms_str = poll_ms.to_string();
+            eprintln!("[PulseScope][debug] poll_ms={}", poll_ms);
+        }
+
+        if let Some(path) = entry.import_excel.as_deref() {
+            match load_bms_excel(path) {
+                Ok(next_table) => {
+                    let count = next_table.effective_rows.len();
+                    self.apply_table(next_table, cx);
+                    let msg = format!(
+                        "调试入口自动导入点表: {} ({} 点)",
+                        path.display(),
+                        count
+                    );
+                    eprintln!("[PulseScope][debug] {}", msg);
+                    self.history.push_info(ts(), msg);
+                }
+                Err(err) => {
+                    let msg = format!("调试入口自动导入点表失败: {} — {}", path.display(), err);
+                    eprintln!("[PulseScope][debug] {}", msg);
+                    self.status_line = msg.clone();
+                    self.history.push_info(ts(), format!("! {}", msg));
+                }
+            }
+        }
+
+        if let Some(target) = entry.connect_tcp.as_ref() {
+            self.proto = ConnProtocol::Tcp;
+            self.tcp_host = target.host.clone();
+            self.tcp_port_str = target.port.to_string();
+            let msg = format!(
+                "调试入口自动连接 TCP {}:{}",
+                target.host, target.port
+            );
+            eprintln!("[PulseScope][debug] {}", msg);
+            self.history.push_info(ts(), msg);
+            self.connect_now(cx);
+        }
+
+        cx.notify();
     }
 
     pub fn handle_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         if ev.keystroke.key.as_str() == "escape" {
             if self.editing_field.is_some() {
+                if self.editing_field == Some(EditField::WaveWindow) {
+                    self.wave_window_input = self.wave_window.to_string();
+                }
                 self.editing_field = None;
             } else if self.show_conn_modal {
                 self.show_conn_modal = false;
@@ -243,19 +395,40 @@ impl PulseScopeApp {
         {
             return;
         }
+        let is_cfg_field = matches!(field, EditField::CfgAddr(_) | EditField::CfgSpan(_));
         match ev.keystroke.key.as_str() {
             "enter" => {
+                if field == EditField::WaveWindow {
+                    self.finish_wave_window_edit();
+                }
                 self.editing_field = None;
                 cx.notify();
                 return;
             }
             "tab" => {
-                self.editing_field = Some(self.next_field(field));
+                if field == EditField::WaveWindow {
+                    self.finish_wave_window_edit();
+                    self.editing_field = None;
+                    cx.notify();
+                    return;
+                }
+                let in_drawer_cfg = self.show_drawer
+                    && self.right_tab == RightTab::PointTable
+                    && self.pt_common_mode;
+                let next = if in_drawer_cfg && !self.show_conn_modal {
+                    self.next_config_field(field)
+                } else {
+                    self.next_field(field)
+                };
+                self.editing_field = Some(next);
                 cx.notify();
                 return;
             }
             "backspace" => {
                 self.field_mut(field).pop();
+                if field == EditField::WaveWindow {
+                    self.apply_wave_window_input();
+                }
                 cx.notify();
                 return;
             }
@@ -271,17 +444,32 @@ impl PulseScopeApp {
                     EditField::RtuPort => {
                         c.is_ascii_alphanumeric() || c == '/' || c == '\\' || c == '-' || c == '_' || c == '.'
                     }
+                    EditField::CfgAddr(_) => {
+                        if is_cfg_field {
+                            c.is_ascii_digit() || c == ':' || c == '.'
+                        } else {
+                            false
+                        }
+                    }
+                    EditField::CfgSpan(_) => c.is_ascii_digit(),
+                    EditField::WaveWindow => c.is_ascii_digit(),
                     EditField::TcpPort
                     | EditField::SlaveId
                     | EditField::PollMs
                     | EditField::TimeoutMs => c.is_ascii_digit(),
                 };
                 if allowed {
+                    let max_len = if field == EditField::WaveWindow { 9 } else { 48 };
                     let target = self.field_mut(field);
-                    if target.len() < 48 {
+                    if target.len() < max_len {
                         target.push(c);
                     }
                 }
+            }
+            if field == EditField::WaveWindow {
+                self.apply_wave_window_input();
+            } else {
+                self.config_error = None;
             }
             cx.notify();
         }
@@ -305,6 +493,18 @@ impl PulseScopeApp {
         }
     }
 
+    fn next_config_field(&self, cur: EditField) -> EditField {
+        let n = self.manual_config.entries.len();
+        if n == 0 {
+            return cur;
+        }
+        match cur {
+            EditField::CfgAddr(i) => EditField::CfgSpan(i),
+            EditField::CfgSpan(i) => EditField::CfgAddr((i + 1).min(n - 1)),
+            _ => EditField::CfgAddr(0),
+        }
+    }
+
     fn field_mut(&mut self, field: EditField) -> &mut String {
         match field {
             EditField::TcpHost => &mut self.tcp_host,
@@ -313,6 +513,9 @@ impl PulseScopeApp {
             EditField::SlaveId => &mut self.slave_id_str,
             EditField::PollMs => &mut self.poll_ms_str,
             EditField::TimeoutMs => &mut self.timeout_ms_str,
+            EditField::CfgAddr(i) => &mut self.manual_config.entries[i].addr,
+            EditField::CfgSpan(i) => &mut self.manual_config.entries[i].span,
+            EditField::WaveWindow => &mut self.wave_window_input,
         }
     }
 
@@ -324,23 +527,67 @@ impl PulseScopeApp {
             EditField::SlaveId => &self.slave_id_str,
             EditField::PollMs => &self.poll_ms_str,
             EditField::TimeoutMs => &self.timeout_ms_str,
+            EditField::CfgAddr(i) => &self.manual_config.entries[i].addr,
+            EditField::CfgSpan(i) => &self.manual_config.entries[i].span,
+            EditField::WaveWindow => &self.wave_window_input,
         }
     }
 
-    pub fn apply_table(&mut self, next_table: BmsPointTable, cx: &mut Context<Self>) {
-        self.status_line = format!(
-            "已加载 {} ({} 点 · {} 个候选分组，请在「点表」中勾选实际使用分组)",
+    pub fn apply_table(&mut self, mut next_table: BmsPointTable, cx: &mut Context<Self>) {
+        // 默认全部启用：导入后立即按全部分组生成监控视图，
+        // 现场不用的分组由用户到诊断抽屉「点表」中关闭。
+        next_table.reset_selection(true);
+        let status = format!(
+            "已加载 {} ({} 点 · {} 个分组已全部启用，可在诊断抽屉「点表」中关闭不用的分组，或切到「公共配置」编辑)",
             next_table.source_name,
             next_table.effective_rows.len(),
-            next_table.group_options.len()
+            next_table.views.first().map(|v| v.groups.len()).unwrap_or(0)
         );
-        self.table = next_table.clone();
-        self.view_idx = 0;
-        self.history.clear_wave();
-        self.hover_sample = None;
+        let wire = next_table.clone();
+        self.apply_table_local(next_table, status, true);
         self.ai_bridge
             .update(&self.source, self.conn_state, &self.table, &self.history);
-        let _ = self.cmd_tx.send(PollerCmd::SetTable(next_table));
+        let _ = self.cmd_tx.send(PollerCmd::SetTable(wire));
+        cx.notify();
+    }
+
+    /// 用同一套公共配置项生成点表并应用（手动配置路径，与 Excel 导入共用）。
+    pub fn apply_manual_config(&mut self, cx: &mut Context<Self>) {
+        self.editing_field = None;
+        match self.manual_config.to_table() {
+            Ok(table) => {
+                let status = format!(
+                    "已应用手动公共配置 ({} 点 · {} 个分组)",
+                    table.effective_rows.len(),
+                    table.group_options.len()
+                );
+                let wire = table.clone();
+                self.apply_table_local(table, status, true);
+                self.ai_bridge
+                    .update(&self.source, self.conn_state, &self.table, &self.history);
+                let _ = self.cmd_tx.send(PollerCmd::SetTable(wire));
+                cx.notify();
+            }
+            Err(err) => {
+                self.config_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn reset_manual_config(&mut self, cx: &mut Context<Self>) {
+        self.manual_config = CommonConfig::defaults();
+        self.config_error = None;
+        cx.notify();
+    }
+
+    /// 从当前点表重新读取公共配置项（导入 Excel 后可直接在此修改）。
+    pub fn reload_manual_config_from_table(&mut self, cx: &mut Context<Self>) {
+        if !self.table.is_empty() {
+            self.manual_config = CommonConfig::from_table(&self.table);
+        }
+        self.config_error = None;
+        self.editing_field = None;
         cx.notify();
     }
 
@@ -390,13 +637,9 @@ impl PulseScopeApp {
     }
 
     pub fn connect_now(&mut self, cx: &mut Context<Self>) {
-        if self.table.is_empty() {
-            self.status_line = "请先导入 Excel 点表，再连接 PLC".into();
-            self.right_tab = RightTab::PointTable;
-            cx.notify();
-            return;
-        }
         self.editing_field = None;
+        // 先连接设备：不再要求先导入点表。此时连接按无点表状态建立，
+        // 连接成功后再随时导入 Excel 配置或应用手动公共配置即可。
         self.show_conn_modal = false;
         let slave_id = self.slave_id_str.trim().parse::<u8>().unwrap_or(1).max(1);
         let poll_ms = self.poll_ms_str.trim().parse::<u64>().unwrap_or(200).max(50);
@@ -428,6 +671,18 @@ impl PulseScopeApp {
         self.source = cfg.clone();
         self.conn_state = ConnState::Connecting;
         self.paused = false;
+        if self.table.is_empty() {
+            // 未应用点表时连接：清空上一次连接留下的波形，避免旧数据串显。
+            self.history.clear_wave();
+            self.hover_sample = None;
+        }
+        self.status_line = if self.table.is_empty() {
+            format!("正在连接 {} ... 连接后可导入点表或手动配置公共点位", cfg.summary())
+        } else {
+            format!("正在连接 {} ...", cfg.summary())
+        };
+        self.ai_bridge
+            .update(&self.source, self.conn_state, &self.table, &self.history);
         let _ = self.cmd_tx.send(PollerCmd::Connect(cfg));
         cx.notify();
     }
@@ -436,6 +691,10 @@ impl PulseScopeApp {
         self.source = SourceConfig::Disconnected;
         self.conn_state = ConnState::Disconnected;
         self.show_conn_modal = false;
+        if self.table.is_empty() {
+            self.history.clear_wave();
+            self.hover_sample = None;
+        }
         let _ = self.cmd_tx.send(PollerCmd::Disconnect);
         cx.notify();
     }
@@ -446,14 +705,31 @@ impl PulseScopeApp {
         cx.notify();
     }
 
-    pub fn cycle_wave_window(&mut self, cx: &mut Context<Self>) {
-        let cur = WAVE_WINDOWS
-            .iter()
-            .position(|&w| w == self.wave_window)
-            .unwrap_or(1);
-        self.wave_window = WAVE_WINDOWS[(cur + 1) % WAVE_WINDOWS.len()];
+    /// 进入时间轴窗口拍数编辑态（预填当前值）
+    pub fn begin_wave_window_edit(&mut self, cx: &mut Context<Self>) {
+        self.wave_window_input = self.wave_window.to_string();
+        self.editing_field = Some(EditField::WaveWindow);
         self.hover_sample = None;
         cx.notify();
+    }
+
+    /// 按输入框当前文本即时应用任意正整数拍数，并按需扩大历史采样环容量（不做固定预设限制）
+    pub fn apply_wave_window_input(&mut self) {
+        let Some(n) = parse_wave_window_input(&self.wave_window_input) else {
+            return;
+        };
+        if n == self.wave_window {
+            return;
+        }
+        self.wave_window = n;
+        self.history.ensure_frame_capacity(n);
+        self.hover_sample = None;
+    }
+
+    /// 结束时间轴编辑：非法/空输入回退到当前有效窗口值
+    pub fn finish_wave_window_edit(&mut self) {
+        self.apply_wave_window_input();
+        self.wave_window_input = self.wave_window.to_string();
     }
 
     pub fn toggle_wave_expand(&mut self, cx: &mut Context<Self>) {
@@ -464,33 +740,54 @@ impl PulseScopeApp {
     pub fn toggle_group(&mut self, key: &str, cx: &mut Context<Self>) {
         let enabled = !self.table.enabled_groups.contains(key);
         self.table.set_group_enabled(key, enabled);
-        self.history.clear_wave();
-        self.hover_sample = None;
-        self.ai_bridge
-            .update(&self.source, self.conn_state, &self.table, &self.history);
-        let _ = self.cmd_tx.send(PollerCmd::SetTable(self.table.clone()));
-        cx.notify();
+        self.after_selection_changed(cx);
     }
 
     pub fn toggle_signal(&mut self, signal: &str, cx: &mut Context<Self>) {
         let enabled = !self.table.enabled_signals.contains(signal);
         self.table.set_signal_enabled(signal, enabled);
-        self.history.clear_wave();
-        self.hover_sample = None;
-        self.ai_bridge
-            .update(&self.source, self.conn_state, &self.table, &self.history);
-        let _ = self.cmd_tx.send(PollerCmd::SetTable(self.table.clone()));
-        cx.notify();
+        self.after_selection_changed(cx);
     }
 
     pub fn toggle_analog(&mut self, addr: u16, cx: &mut Context<Self>) {
         let enabled = !self.table.enabled_analogs.contains(&addr);
         self.table.set_analog_enabled(addr, enabled);
-        self.history.clear_wave();
-        self.hover_sample = None;
+        self.after_selection_changed(cx);
+    }
+
+    /// 一次性启用 / 关闭点表中的全部模拟量，效果与在诊断抽屉「点表」中逐项勾选一致。
+    pub fn set_all_analogs_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let addrs: Vec<u16> = self.table.analogs.iter().map(|a| a.addr).collect();
+        for addr in addrs {
+            self.table.set_analog_enabled(addr, enabled);
+        }
+        self.after_selection_changed(cx);
+    }
+
+    /// 波形轨「不启用」按钮：与诊断抽屉「点表」中取消勾选对应信号/分组效果完全一致。
+    pub fn disable_track(&mut self, action: &waveform::DisableAction, cx: &mut Context<Self>) {
+        match action {
+            waveform::DisableAction::Analog(addr) => {
+                self.table.set_analog_enabled(*addr, false);
+            }
+            waveform::DisableAction::Signal(sig) => {
+                self.table.set_signal_enabled(sig, false);
+            }
+            waveform::DisableAction::Group(key) => {
+                self.table.set_group_enabled(key, false);
+            }
+        }
+        self.after_selection_changed(cx);
+    }
+
+    /// 启用/取消勾选变化后的统一处理：
+    /// 不清空历史曲线，而是用新点表重新解码已有帧（保留原始寄存器与时间戳），
+    /// 仅让被取消的轨道隐藏、其余曲线原样保留；同时通知轮询线程只更新点表不重置缓存。
+    fn after_selection_changed(&mut self, cx: &mut Context<Self>) {
+        self.history.redecode_with_table(&self.table, self.view_idx);
         self.ai_bridge
             .update(&self.source, self.conn_state, &self.table, &self.history);
-        let _ = self.cmd_tx.send(PollerCmd::SetTable(self.table.clone()));
+        let _ = self.cmd_tx.send(PollerCmd::UpdateTable(self.table.clone()));
         cx.notify();
     }
 
@@ -876,22 +1173,28 @@ impl PulseScopeApp {
                                 dark_btn("m-disc", "断开连接", BtnStyle::Danger)
                                     .on_click(cx.listener(|this, _, _, cx| this.disconnect_now(cx)))
                             } else {
-                                dark_btn("m-connect", "应用并连接 PLC", BtnStyle::Success)
+                                dark_btn("m-connect", "连接设备", BtnStyle::Success)
                                     .on_click(cx.listener(|this, _, _, cx| this.connect_now(cx)))
                             }),
                     ),
             )
     }
+
 }
+
 
 impl Render for PulseScopeApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_frame = self
-            .history
-            .latest()
-            .cloned()
-            .or_else(|| preview_frame(&self.table, self.view_idx));
         let is_active = self.source.is_connected_target();
+        let active_frame = if self.table.is_empty() && !is_active {
+            // 未连接且未配置点表：不展示任何历史残留帧，回到「先连接设备」引导页。
+            None
+        } else {
+            self.history
+                .latest()
+                .cloned()
+                .or_else(|| preview_frame(&self.table, self.view_idx))
+        };
 
         let (badge_bg, badge_border, badge_fg, badge_text) = match self.conn_state {
             ConnState::Connected => (
@@ -1012,13 +1315,22 @@ impl Render for PulseScopeApp {
                         })),
                     )
                     .child(
-                        dark_btn("top-ai-snap", "导出 AI 快照", BtnStyle::Ghost)
-                            .on_click(cx.listener(|this, _, _, cx| this.export_ai_snapshot(cx))),
+                        icon_btn(
+                            "top-ai-snap",
+                            ICON_AI_SNAPSHOT_SVG,
+                            "导出 AI 诊断快照 (JSON)",
+                            BtnStyle::Ghost,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.export_ai_snapshot(cx))),
                     )
                     .child(
                         dark_btn(
                             "top-pause",
-                            if self.paused { "继续" } else { "暂停" },
+                            if self.paused {
+                "继续"
+            } else {
+                "暂停"
+            },
                             if self.paused { BtnStyle::Primary } else { BtnStyle::Normal },
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
@@ -1053,6 +1365,7 @@ impl Render for PulseScopeApp {
                 &self.table,
                 &self.history.timing,
                 &self.status_line,
+                is_active,
                 cx,
             ))
             .child(waveform::render_waveform(
@@ -1060,6 +1373,8 @@ impl Render for PulseScopeApp {
                 &self.table,
                 active_frame.as_ref(),
                 self.wave_window,
+                self.editing_field == Some(EditField::WaveWindow),
+                &self.wave_window_input,
                 self.wave_expanded,
                 &self.folded_tracks,
                 self.hover_sample,
@@ -1099,6 +1414,10 @@ impl Render for PulseScopeApp {
                         self.allow_live_write,
                         self.log_filter,
                         &self.log_scroll_handle,
+                        self.pt_common_mode,
+                        &self.manual_config,
+                        self.config_error.as_deref(),
+                        self.editing_field,
                         cx,
                     )),
             );
@@ -1109,5 +1428,32 @@ impl Render for PulseScopeApp {
         }
 
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_wave_window_input;
+    use crate::history::HistoryRing;
+
+    #[test]
+    fn test_wave_window_accepts_any_positive_integer() {
+        assert_eq!(parse_wave_window_input("1"), Some(1));
+        assert_eq!(parse_wave_window_input("45"), Some(45));
+        assert_eq!(parse_wave_window_input(" 500 "), Some(500));
+        assert_eq!(parse_wave_window_input("100000"), Some(100000));
+        assert_eq!(parse_wave_window_input("0"), None);
+        assert_eq!(parse_wave_window_input(""), None);
+        assert_eq!(parse_wave_window_input("abc"), None);
+        assert_eq!(parse_wave_window_input("-5"), None);
+    }
+
+    #[test]
+    fn test_history_capacity_grows_with_custom_wave_window() {
+        let mut ring = HistoryRing::new(300, 160);
+        ring.ensure_frame_capacity(2000);
+        assert_eq!(ring.max_frames, 2000);
+        ring.ensure_frame_capacity(60);
+        assert_eq!(ring.max_frames, 2000, "缩小窗口不应丢弃已扩容的采样容量");
     }
 }

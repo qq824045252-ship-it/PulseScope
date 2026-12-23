@@ -17,6 +17,8 @@ pub enum PollerCmd {
     Connect(SourceConfig),
     Disconnect,
     SetTable(BmsPointTable),
+    /// 仅更新点表启用状态（不重置寄存器缓存与采样计数，避免曲线被清空重画）
+    UpdateTable(BmsPointTable),
     SetViewIdx(usize),
     SetPaused(bool),
     SetAllowLiveWrite(bool),
@@ -90,6 +92,8 @@ pub fn spawn_poller(
                                 PollerCmd::Disconnect => {
                                     live_ctx = None;
                                     source = SourceConfig::Disconnected;
+                                    regs.clear();
+                                    prev_regs.clear();
                                     let _ = ev_tx.send(PollerEvent::ConnState(
                                         ConnState::Disconnected,
                                         "已断开 PLC 连接".into(),
@@ -98,12 +102,20 @@ pub fn spawn_poller(
                                 PollerCmd::SetTable(t) => {
                                     table = t;
                                     view_idx = 0;
+                                    regs.clear();
+                                    prev_regs.clear();
+                                    tick = 0;
                                     let _ = ev_tx.send(PollerEvent::Status(format!(
                                         "点表已加载: {} ({} 个有效点位，{} 个视图)",
                                         table.source_name,
                                         table.effective_rows.len(),
                                         table.views.len()
                                     )));
+                                }
+                                PollerCmd::UpdateTable(t) => {
+                                    // 仅切换启用/取消勾选：保留当前寄存器缓存与 tick，
+                                    // 下一拍直接用新点表解码，历史曲线由 UI 侧重新解码保留。
+                                    table = t;
                                 }
                                 PollerCmd::SetViewIdx(idx) => {
                                     view_idx = idx;
@@ -141,16 +153,10 @@ pub fn spawn_poller(
                             if paused || !source.is_connected_target() {
                                 continue;
                             }
-                            if table.is_empty() {
-                                let _ = ev_tx.send(PollerEvent::Error("尚未加载点表，请先导入 Excel 点位表".into()));
-                                live_ctx = None;
-                                source = SourceConfig::Disconnected;
-                                let _ = ev_tx.send(PollerEvent::ConnState(
-                                    ConnState::Disconnected,
-                                    "请先导入点表再连接 PLC".into(),
-                                ));
-                                continue;
-                            }
+
+                            // 先连接设备：没有点表时也建立连接并保持连接状态，
+                            // 只是不读取寄存器、不产生数据帧，等待用户导入点表或应用手动配置。
+                            let has_table = !table.is_empty();
 
                             match &source {
                                 SourceConfig::Disconnected => continue,
@@ -167,7 +173,14 @@ pub fn spawn_poller(
                                                 live_ctx = Some(ctx);
                                                 let _ = ev_tx.send(PollerEvent::ConnState(
                                                     ConnState::Connected,
-                                                    format!("已连接 TCP {}:{} [ID={}]", host, port, slave_id),
+                                                    if has_table {
+                                                        format!("已连接 TCP {}:{} [ID={}]", host, port, slave_id)
+                                                    } else {
+                                                        format!(
+                                                            "已连接 TCP {}:{} [ID={}] · 尚未导入点表，也未配置公共点位",
+                                                            host, port, slave_id
+                                                        )
+                                                    },
                                                 ));
                                             }
                                             Err(err) => {
@@ -178,6 +191,9 @@ pub fn spawn_poller(
                                                 continue;
                                             }
                                         }
+                                    }
+                                    if !has_table {
+                                        continue;
                                     }
                                     if let Some(ctx) = live_ctx.as_mut() {
                                         match poll_ranges(ctx, &table, *timeout_ms).await {
@@ -221,7 +237,14 @@ pub fn spawn_poller(
                                                 live_ctx = Some(ctx);
                                                 let _ = ev_tx.send(PollerEvent::ConnState(
                                                     ConnState::Connected,
-                                                    format!("已打开串口 {} @{} [ID={}]", port_name, baud_rate, slave_id),
+                                                    if has_table {
+                                                        format!("已打开串口 {} @{} [ID={}]", port_name, baud_rate, slave_id)
+                                                    } else {
+                                                        format!(
+                                                            "已打开串口 {} @{} [ID={}] · 尚未导入点表，也未配置公共点位",
+                                                            port_name, baud_rate, slave_id
+                                                        )
+                                                    },
                                                 ));
                                             }
                                             Err(err) => {
@@ -232,6 +255,9 @@ pub fn spawn_poller(
                                                 continue;
                                             }
                                         }
+                                    }
+                                    if !has_table {
+                                        continue;
                                     }
                                     if let Some(ctx) = live_ctx.as_mut() {
                                         match poll_ranges(ctx, &table, *timeout_ms).await {
@@ -367,4 +393,159 @@ async fn poll_ranges(
         }
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use crate::point_config::CommonConfig;
+
+    /// 极简 Modbus TCP 从站：只应答 FC03（保持寄存器读），返回固定寄存器表。
+    fn spawn_mock_modbus_slave(regs: Vec<u16>) -> (u16, Arc<AtomicBool>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = stop.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_c.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                let mut buf = [0u8; 260];
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n < 12 {
+                        break;
+                    }
+                    let trans = [buf[0], buf[1]];
+                    let proto = [buf[2], buf[3]];
+                    let unit = buf[6];
+                    let func = buf[7];
+                    if func != 3 {
+                        break;
+                    }
+                    let start = u16::from_be_bytes([buf[8], buf[9]]);
+                    let qty = u16::from_be_bytes([buf[10], buf[11]]) as usize;
+                    let mut pdu = vec![0x03u8, (qty * 2) as u8];
+                    for i in 0..qty {
+                        let v = regs
+                            .get(start as usize + i)
+                            .copied()
+                            .unwrap_or(0);
+                        pdu.extend_from_slice(&v.to_be_bytes());
+                    }
+                    let mut frame = Vec::with_capacity(7 + pdu.len());
+                    frame.extend_from_slice(&trans);
+                    frame.extend_from_slice(&proto);
+                    frame.extend_from_slice(&((pdu.len() + 1) as u16).to_be_bytes());
+                    frame.push(unit);
+                    frame.extend_from_slice(&pdu);
+                    if stream.write_all(&frame).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (port, stop)
+    }
+
+    fn sample_table() -> BmsPointTable {
+        let mut cfg = CommonConfig::defaults();
+        for e in &mut cfg.entries {
+            match e.id.as_str() {
+                "poppet:coil_on" => {
+                    e.addr = "40020:0".into();
+                    e.span = "12".into();
+                }
+                "poppet:coil_off" => {
+                    e.addr = "40024:0".into();
+                    e.span = "12".into();
+                }
+                "pulse:bitmap" => {
+                    e.addr = "40028:0".into();
+                    e.span = "13".into();
+                }
+                _ => {}
+            }
+        }
+        cfg.to_table().unwrap()
+    }
+
+    #[test]
+    fn test_connect_first_without_table_then_apply_table_later() {
+        // PDU 下标 = addr - 40001；40020:0=1(1#得电)、40024:0=0(1#失电)、40028:2=1(3#脉冲阀)
+        let mut regs = vec![0u16; 40];
+        regs[19] = 0b1;
+        regs[23] = 0b1111_1111_1111_1110;
+        regs[27] = 0b100;
+        let (port, stop) = spawn_mock_modbus_slave(regs);
+
+        let (cmd_tx, mut ev_rx) = spawn_poller(BmsPointTable::default());
+        let _ = cmd_tx.send(PollerCmd::Connect(SourceConfig::ModbusTcp {
+            host: "127.0.0.1".into(),
+            port,
+            slave_id: 1,
+            poll_ms: 60,
+            timeout_ms: 600,
+        }));
+
+        // 1) 未导入/未配置点表时也必须先连上，且不产生任何数据帧。
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_connected = false;
+        let mut frames_before_table = 0usize;
+        while std::time::Instant::now() < deadline && !saw_connected {
+            match ev_rx.try_recv() {
+                Ok(PollerEvent::ConnState(st, _)) => {
+                    if st == ConnState::Connected {
+                        saw_connected = true;
+                    }
+                }
+                Ok(PollerEvent::Frame(_)) => frames_before_table += 1,
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert!(saw_connected, "未导入点表也必须能够建立并保持连接");
+
+        let settle = std::time::Instant::now() + Duration::from_millis(300);
+        while std::time::Instant::now() < settle {
+            if let Ok(PollerEvent::Frame(_)) = ev_rx.try_recv() {
+                frames_before_table += 1;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            frames_before_table, 0,
+            "没有任何已应用的点表时不得凭空产生探测数据帧"
+        );
+
+        // 2) 此时再应用手动公共配置（导入路径同理），立即开始按点表解码出帧。
+        let _ = cmd_tx.send(PollerCmd::SetTable(sample_table()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut frame = None;
+        while std::time::Instant::now() < deadline {
+            match ev_rx.try_recv() {
+                Ok(PollerEvent::Frame(f)) => {
+                    frame = Some(f);
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+
+        let _ = cmd_tx.send(PollerCmd::Disconnect);
+        stop.store(true, Ordering::Relaxed);
+
+        let frame = frame.expect("应用点表后应开始输出实时帧");
+        assert_eq!(frame.groups.len(), 1);
+        let g = &frame.groups[0];
+        assert_eq!(g.chambers.len(), 12);
+        assert_eq!(g.active_ch_num, 1);
+        assert_eq!(g.active_pulse_val, 3);
+    }
 }

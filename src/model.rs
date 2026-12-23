@@ -237,6 +237,8 @@ pub struct GroupSnapshot {
     pub cmd_up_ch: u16,
     pub has_conflict: bool,
     pub active_pulse_val: u16,
+    /// 当前采样拍全部处于动作态的脉冲阀号（序号源至多 1 个；Bitmap 可多位同时置位）
+    pub active_pulse_vals: Vec<u16>,
     pub pulse_mismatch: bool,
 }
 

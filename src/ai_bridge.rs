@@ -154,14 +154,21 @@ fn format_frame_compact(f: &DecodedFrame) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
+            let active_pulse_vals = g
+                .active_pulse_vals
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
             format!(
-                r#"{{"name":"{}","offline":{},"coil_on_ch":{},"limit_close_ch":{},"active_ch":{},"pulse_v":{},"conflict":{},"mismatch":{},"active":[{}]}}"#,
+                r#"{{"name":"{}","offline":{},"coil_on_ch":{},"limit_close_ch":{},"active_ch":{},"pulse_v":{},"pulse_vals":[{}],"conflict":{},"mismatch":{},"active":[{}]}}"#,
                 esc(&g.name),
                 g.is_offline,
                 g.coil_on_ch,
                 g.limit_close_ch,
                 g.active_ch_num,
                 g.active_pulse_val,
+                active_pulse_vals,
                 g.has_conflict,
                 g.pulse_mismatch,
                 active_chambers
