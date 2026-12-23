@@ -406,6 +406,11 @@ impl HistoryRing {
             if !g.is_offline {
                 continue;
             }
+            let timeout_ms = if g.mismatch_timeout_ms > 0 {
+                g.mismatch_timeout_ms
+            } else {
+                self.mismatch_timeout_ms
+            };
             let short_name = g.name.split('·').next().unwrap_or(&g.name).trim();
             for ch in &g.chambers {
                 let key = (gi, ch.num);
@@ -413,7 +418,7 @@ impl HistoryRing {
                     seen.insert(key);
                     let start = *self.mismatch_since.entry(key).or_insert(now);
                     let elapsed = now.duration_since(start).as_millis() as u64;
-                    if elapsed >= self.mismatch_timeout_ms && self.mismatch_reported.insert(key) {
+                    if elapsed >= timeout_ms && self.mismatch_reported.insert(key) {
                         out.push(ChangeEvent {
                             timestamp: frame.timestamp.clone(),
                             kind: EventKind::Anomaly,
@@ -424,7 +429,7 @@ impl HistoryRing {
                                 ch.num,
                                 coil_state_label(ch.coil_state),
                                 limit_state_label(ch.limit_state),
-                                self.mismatch_timeout_ms
+                                timeout_ms
                             ),
                         });
                     }
@@ -450,7 +455,7 @@ impl HistoryRing {
     }
 }
 
-fn coil_state_label(s: PoppetState) -> &'static str {
+pub fn coil_state_label(s: PoppetState) -> &'static str {
     match s {
         PoppetState::Open => "失电",
         PoppetState::Closed => "得电",
@@ -460,7 +465,7 @@ fn coil_state_label(s: PoppetState) -> &'static str {
     }
 }
 
-fn limit_state_label(s: PoppetState) -> &'static str {
+pub fn limit_state_label(s: PoppetState) -> &'static str {
     match s {
         PoppetState::Open => "开到位",
         PoppetState::Closed => "关到位",

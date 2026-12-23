@@ -27,6 +27,9 @@ fn format_live_probe(
     let Some((addr, bit)) = parse_address_cell(trimmed) else {
         return ("地址格式有误".into(), rgb(0xf43f5e));
     };
+    if addr < 40001 {
+        return (format!("R{} 需 ≥ 40001", addr), rgb(0xf43f5e));
+    }
     let Some(&word) = frame.registers.get(&addr) else {
         return (format!("R{} 未读到", addr), rgb(0xf59e0b));
     };
@@ -482,9 +485,7 @@ fn render_step1(app: &PulseScopeApp, cx: &mut Context<PulseScopeApp>) -> Div {
                         },
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(l) = this.wizard_profile.lanes.get_mut(idx) {
-                            l.mode = CleaningMode::Offline;
-                        }
+                        this.wizard_profile.set_lane_mode(idx, CleaningMode::Offline);
                         cx.notify();
                     })),
                 )
@@ -499,9 +500,7 @@ fn render_step1(app: &PulseScopeApp, cx: &mut Context<PulseScopeApp>) -> Div {
                         },
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(l) = this.wizard_profile.lanes.get_mut(idx) {
-                            l.mode = CleaningMode::Online;
-                        }
+                        this.wizard_profile.set_lane_mode(idx, CleaningMode::Online);
                         cx.notify();
                     })),
                 );
@@ -533,9 +532,9 @@ fn render_pulse_card(
 ) -> Div {
     let pulse_is_bit = lane.pulse_kind != PulseSignalKind::IntIndex;
     let pulse_placeholder = match lane.pulse_kind {
-        PulseSignalKind::IntIndex => "如 13",
-        PulseSignalKind::SharedBitmap => "如 24:0",
-        PulseSignalKind::MatrixBitmap => "如 30:0",
+        PulseSignalKind::IntIndex => "如 40015",
+        PulseSignalKind::SharedBitmap => "如 40028:0",
+        PulseSignalKind::MatrixBitmap => "如 40028:0",
     };
 
     div()
@@ -723,7 +722,7 @@ fn render_step2(
                 div()
                     .text_xs()
                     .text_color(rgb(0x64748b))
-                    .child("Bool 位点格式: 寄存器:位号（如 20:0）；Int 寄存器直接填地址（如 13）"),
+                    .child("Bool 位点格式: 寄存器:位号（如 40020:0）；Int 寄存器直接填地址（如 40015）；均为 40001-based"),
             ),
     );
 
@@ -842,7 +841,7 @@ fn render_step2(
                     } else {
                         "动作信号起始地址"
                     },
-                    "如 20:0",
+                    "如 40020:0",
                     EditField::WizPoppetOnAddr(lane_idx),
                     true,
                     frame,
@@ -854,7 +853,7 @@ fn render_step2(
                     app,
                     ("wiz-pop-off", lane_idx),
                     "失电复位起始地址",
-                    "如 21:0",
+                    "如 40024:0",
                     EditField::WizPoppetOffAddr(lane_idx),
                     true,
                     frame,
@@ -926,7 +925,7 @@ fn render_step2(
                     app,
                     ("wiz-pop-open", lane_idx),
                     "开到位起始地址",
-                    "如 22:0",
+                    "如 40022:0",
                     EditField::WizPoppetOpenAddr(lane_idx),
                     true,
                     frame,
@@ -939,7 +938,7 @@ fn render_step2(
                         app,
                         ("wiz-pop-close", lane_idx),
                         "关到位起始地址",
-                        "如 23:0",
+                        "如 40023:0",
                         EditField::WizPoppetCloseAddr(lane_idx),
                         true,
                         frame,
@@ -1050,7 +1049,7 @@ fn render_step2(
                     } else {
                         "箱体号 Int 寄存器"
                     },
-                    if is_bit { "如 10:0" } else { "如 10" },
+                    if is_bit { "如 40032:0" } else { "如 40009" },
                     EditField::WizChamberAddr(lane_idx),
                     is_bit,
                     frame,
@@ -1153,7 +1152,7 @@ fn render_step3(
                 .child(render_wiz_input(
                     app,
                     ("wiz-ana-addr", idx),
-                    "如 0",
+                    "如 40001",
                     EditField::WizAnalogAddr(idx),
                     92.0,
                     cx,
@@ -1347,9 +1346,7 @@ pub fn render_wizard_modal(
                         .child(
                             dark_btn("wiz-close-x", "关闭", BtnStyle::Ghost).on_click(cx.listener(
                                 |this, _, _, cx| {
-                                    this.show_wizard_modal = false;
-                                    this.editing_field = None;
-                                    cx.notify();
+                                    this.close_wizard(cx);
                                 },
                             )),
                         ),

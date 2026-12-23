@@ -386,6 +386,7 @@ pub fn build_dynamic_views(table: &mut BmsPointTable, generic_ch_bitmap: BTreeMa
                 chamber_count: n,
                 valve_count: m,
                 poppet_polarity: table.poppet_polarity,
+                mismatch_timeout_ms: 0,
                 chamber_source: ChamberSource::PoppetBitmap {
                     coil_on: table.poppet_coil_on.clone(),
                     coil_off: table.poppet_coil_off.clone(),
@@ -418,6 +419,7 @@ pub fn build_dynamic_views(table: &mut BmsPointTable, generic_ch_bitmap: BTreeMa
                 chamber_count: n,
                 valve_count: m,
                 poppet_polarity: table.poppet_polarity,
+                mismatch_timeout_ms: 0,
                 chamber_source: ChamberSource::OnlineIndex(ca.clone()),
                 pulse_source: p_src,
             },
@@ -440,6 +442,7 @@ pub fn build_dynamic_views(table: &mut BmsPointTable, generic_ch_bitmap: BTreeMa
                 chamber_count: n,
                 valve_count: m,
                 poppet_polarity: table.poppet_polarity,
+                mismatch_timeout_ms: 0,
                 chamber_source: ChamberSource::OnlineIndex(cb.clone()),
                 pulse_source: p_src,
             },
@@ -456,6 +459,7 @@ pub fn build_dynamic_views(table: &mut BmsPointTable, generic_ch_bitmap: BTreeMa
                 chamber_count: n,
                 valve_count: 0,
                 poppet_polarity: table.poppet_polarity,
+                mismatch_timeout_ms: 0,
                 chamber_source: ChamberSource::OnlineBitmap(table.left_ch_bitmap.clone()),
                 pulse_source: PulseSource::None,
             },
@@ -470,6 +474,7 @@ pub fn build_dynamic_views(table: &mut BmsPointTable, generic_ch_bitmap: BTreeMa
                 chamber_count: n,
                 valve_count: 0,
                 poppet_polarity: table.poppet_polarity,
+                mismatch_timeout_ms: 0,
                 chamber_source: ChamberSource::OnlineBitmap(table.right_ch_bitmap.clone()),
                 pulse_source: PulseSource::None,
             },
@@ -484,6 +489,7 @@ pub fn build_dynamic_views(table: &mut BmsPointTable, generic_ch_bitmap: BTreeMa
                 chamber_count: n,
                 valve_count: 0,
                 poppet_polarity: table.poppet_polarity,
+                mismatch_timeout_ms: 0,
                 chamber_source: ChamberSource::OnlineBitmap(generic_ch_bitmap),
                 pulse_source: PulseSource::None,
             },
@@ -502,39 +508,38 @@ impl BmsPointTable {
                 continue;
             }
             let mut g = opt.group.clone();
-            if opt.key == "poppet" {
-                if let ChamberSource::PoppetBitmap {
-                    coil_on,
-                    coil_off,
-                    limit_open,
-                    limit_close,
-                    cmd_down,
-                    cmd_up,
-                } = &mut g.chamber_source
-                {
-                    if !self.enabled_signals.contains("poppet_on") {
-                        coil_on.clear();
-                    }
-                    if !self.enabled_signals.contains("poppet_off") {
-                        coil_off.clear();
-                    }
-                    let has_any = !coil_on.is_empty()
-                        || !coil_off.is_empty()
-                        || !limit_open.is_empty()
-                        || !limit_close.is_empty()
-                        || !cmd_down.is_empty()
-                        || !cmd_up.is_empty();
-                    if !has_any {
-                        continue;
-                    }
-                    let n = g.chamber_count;
-                    let m = g.valve_count;
-                    g.name = if m > 0 {
-                        format!("提升阀 · {}箱×{}阀", n, m)
-                    } else {
-                        format!("提升阀 · {}箱", n)
-                    };
+            if let ChamberSource::PoppetBitmap {
+                coil_on,
+                coil_off,
+                limit_open,
+                limit_close,
+                cmd_down,
+                cmd_up,
+            } = &mut g.chamber_source
+            {
+                let (on_key, off_key) = crate::model::poppet_signal_keys(&opt.key);
+                if !self.enabled_signals.contains(&on_key) {
+                    coil_on.clear();
                 }
+                if !self.enabled_signals.contains(&off_key) {
+                    coil_off.clear();
+                }
+                let has_any = !coil_on.is_empty()
+                    || !coil_off.is_empty()
+                    || !limit_open.is_empty()
+                    || !limit_close.is_empty()
+                    || !cmd_down.is_empty()
+                    || !cmd_up.is_empty();
+                if !has_any {
+                    continue;
+                }
+                let n = g.chamber_count;
+                let m = g.valve_count;
+                g.name = if m > 0 {
+                    format!("提升阀 · {}箱×{}阀", n, m)
+                } else {
+                    format!("提升阀 · {}箱", n)
+                };
             }
             groups.push(g);
         }
@@ -554,8 +559,12 @@ impl BmsPointTable {
     }
 
     pub fn set_group_enabled(&mut self, key: &str, enabled: bool) {
-        if key == "poppet" {
-            for sig in ["poppet_on", "poppet_off"] {
+        let (on_key, off_key) = crate::model::poppet_signal_keys(key);
+        let is_poppet_group = self.group_options.iter().any(|o| {
+            o.key == key && matches!(o.group.chamber_source, ChamberSource::PoppetBitmap { .. })
+        });
+        if is_poppet_group {
+            for sig in [on_key.as_str(), off_key.as_str()] {
                 if enabled {
                     self.enabled_signals.insert(sig.to_string());
                 } else {
@@ -580,37 +589,52 @@ impl BmsPointTable {
     }
 
     pub fn set_signal_enabled(&mut self, signal: &str, enabled: bool) {
+        // 解析信号所属分组 key：`poppet_on` / `poppet_off` 属于旧 `poppet` 分组，
+        // `<group_key>:poppet_on` / `<group_key>:poppet_off` 属于对应分组（如向导的 `lane-1`）。
+        let group_key = if signal == "poppet_on" || signal == "poppet_off" {
+            "poppet".to_string()
+        } else if let Some(gk) = signal
+            .strip_suffix(":poppet_on")
+            .or_else(|| signal.strip_suffix(":poppet_off"))
+        {
+            gk.to_string()
+        } else {
+            if enabled {
+                self.enabled_signals.insert(signal.to_string());
+            } else {
+                self.enabled_signals.remove(signal);
+            }
+            self.refresh_dynamic_views();
+            return;
+        };
+        let (on_key, off_key) = crate::model::poppet_signal_keys(&group_key);
         if enabled {
             self.enabled_signals.insert(signal.to_string());
-            if signal.starts_with("poppet_") {
-                self.enabled_groups.insert("poppet".to_string());
-            }
+            self.enabled_groups.insert(group_key.clone());
         } else {
             self.enabled_signals.remove(signal);
-            if signal.starts_with("poppet_") {
-                let any_on = self.enabled_signals.contains("poppet_on")
-                    || self.enabled_signals.contains("poppet_off");
-                let has_other = self.group_options.iter().any(|o| {
-                    o.key == "poppet"
-                        && match &o.group.chamber_source {
-                            ChamberSource::PoppetBitmap {
-                                limit_open,
-                                limit_close,
-                                cmd_down,
-                                cmd_up,
-                                ..
-                            } => {
-                                !limit_open.is_empty()
-                                    || !limit_close.is_empty()
-                                    || !cmd_down.is_empty()
-                                    || !cmd_up.is_empty()
-                            }
-                            _ => false,
+            let any_on = self.enabled_signals.contains(&on_key)
+                || self.enabled_signals.contains(&off_key);
+            let has_other = self.group_options.iter().any(|o| {
+                o.key == group_key
+                    && match &o.group.chamber_source {
+                        ChamberSource::PoppetBitmap {
+                            limit_open,
+                            limit_close,
+                            cmd_down,
+                            cmd_up,
+                            ..
+                        } => {
+                            !limit_open.is_empty()
+                                || !limit_close.is_empty()
+                                || !cmd_down.is_empty()
+                                || !cmd_up.is_empty()
                         }
-                });
-                if !any_on && !has_other {
-                    self.enabled_groups.remove("poppet");
-                }
+                        _ => false,
+                    }
+            });
+            if !any_on && !has_other {
+                self.enabled_groups.remove(&group_key);
             }
         }
         self.refresh_dynamic_views();
@@ -632,13 +656,21 @@ impl BmsPointTable {
                 .map(|opt| opt.key.clone())
                 .collect();
             for key in keys {
-                self.enabled_groups.insert(key);
-            }
-            if !self.poppet_coil_on.is_empty() {
-                self.enabled_signals.insert("poppet_on".into());
-            }
-            if !self.poppet_coil_off.is_empty() {
-                self.enabled_signals.insert("poppet_off".into());
+                self.enabled_groups.insert(key.clone());
+                if let Some(opt) = self.group_options.iter().find(|o| o.key == key) {
+                    if let ChamberSource::PoppetBitmap {
+                        coil_on, coil_off, ..
+                    } = &opt.group.chamber_source
+                    {
+                        let (on_key, off_key) = crate::model::poppet_signal_keys(&key);
+                        if !coil_on.is_empty() {
+                            self.enabled_signals.insert(on_key);
+                        }
+                        if !coil_off.is_empty() {
+                            self.enabled_signals.insert(off_key);
+                        }
+                    }
+                }
             }
             for a in &self.analogs {
                 self.enabled_analogs.insert(a.addr);
@@ -650,6 +682,11 @@ impl BmsPointTable {
     /// 自动将所有有效点位的 40001-based 地址合并为连续 FC03 读段（减少 Modbus 轮询往返）
     /// 使用全部分组候选（含未勾选分组）的地址，确保运行中勾选分组也能立即读到数据。
     pub fn coalesce_read_ranges(&self, max_gap: u16, max_words: u16) -> Vec<ReadRange> {
+        crate::model::coalesce_addr_set(self.all_addresses(), max_gap, max_words)
+    }
+
+    /// 收集点表中全部 40001-based 寄存器地址（模拟量、状态位、全部分组候选）。
+    pub fn all_addresses(&self) -> BTreeSet<u16> {
         let mut addrs = BTreeSet::new();
         for a in &self.analogs {
             addrs.insert(a.addr);
@@ -659,75 +696,53 @@ impl BmsPointTable {
         }
         for opt in &self.group_options {
             let g = &opt.group;
-            {
-                match &g.chamber_source {
-                    ChamberSource::PoppetBitmap {
-                        coil_on,
-                        coil_off,
-                        limit_open,
-                        limit_close,
-                        cmd_down,
-                        cmd_up,
-                    } => {
-                        for b in coil_on
-                            .values()
-                            .chain(coil_off.values())
-                            .chain(limit_open.values())
-                            .chain(limit_close.values())
-                            .chain(cmd_down.values())
-                            .chain(cmd_up.values())
-                        {
-                            addrs.insert(b.addr);
-                        }
-                    }
-                    ChamberSource::OnlineBitmap(m) => {
-                        for b in m.values() {
-                            addrs.insert(b.addr);
-                        }
-                    }
-                    ChamberSource::OnlineIndex(i) => {
-                        addrs.insert(i.addr);
+            match &g.chamber_source {
+                ChamberSource::PoppetBitmap {
+                    coil_on,
+                    coil_off,
+                    limit_open,
+                    limit_close,
+                    cmd_down,
+                    cmd_up,
+                } => {
+                    for b in coil_on
+                        .values()
+                        .chain(coil_off.values())
+                        .chain(limit_open.values())
+                        .chain(limit_close.values())
+                        .chain(cmd_down.values())
+                        .chain(cmd_up.values())
+                    {
+                        addrs.insert(b.addr);
                     }
                 }
-                match &g.pulse_source {
-                    PulseSource::SharedBitmap(m) => {
-                        for b in m.values() {
-                            addrs.insert(b.addr);
-                        }
+                ChamberSource::OnlineBitmap(m) => {
+                    for b in m.values() {
+                        addrs.insert(b.addr);
                     }
-                    PulseSource::SharedIndex(i) => {
-                        addrs.insert(i.addr);
-                    }
-                    PulseSource::MatrixBitmap(m) => {
-                        for b in m.values() {
-                            addrs.insert(b.addr);
-                        }
-                    }
-                    PulseSource::None => {}
+                }
+                ChamberSource::OnlineIndex(i) => {
+                    addrs.insert(i.addr);
                 }
             }
-        }
-
-        let mut ranges: Vec<ReadRange> = Vec::new();
-        for addr in addrs {
-            if let Some(last) = ranges.last_mut() {
-                let end = last.end_addr();
-                if addr <= end {
-                    continue;
+            match &g.pulse_source {
+                PulseSource::SharedBitmap(m) => {
+                    for b in m.values() {
+                        addrs.insert(b.addr);
+                    }
                 }
-                let gap = addr - end - 1;
-                let new_count = addr - last.start_addr + 1;
-                if gap <= max_gap && new_count <= max_words {
-                    last.count = new_count;
-                    continue;
+                PulseSource::SharedIndex(i) => {
+                    addrs.insert(i.addr);
                 }
+                PulseSource::MatrixBitmap(m) => {
+                    for b in m.values() {
+                        addrs.insert(b.addr);
+                    }
+                }
+                PulseSource::None => {}
             }
-            ranges.push(ReadRange {
-                start_addr: addr,
-                count: 1,
-            });
         }
-        ranges
+        addrs
     }
 }
 

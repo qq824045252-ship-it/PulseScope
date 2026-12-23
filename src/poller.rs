@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -6,7 +7,7 @@ use tokio::sync::mpsc;
 use tokio_modbus::prelude::*;
 use tokio_serial::{DataBits, Parity, StopBits};
 
-use crate::decoder::decode_frame;
+use crate::decoder::{decode_frame, probe_frame};
 use crate::model::{
     BmsPointTable, ConnState, DecodedFrame, RegisterMap, SerialDataBits, SerialParity,
     SerialStopBits, SourceConfig,
@@ -19,6 +20,9 @@ pub enum PollerCmd {
     SetTable(BmsPointTable),
     /// 仅更新点表启用状态（不重置寄存器缓存与采样计数，避免曲线被清空重画）
     UpdateTable(BmsPointTable),
+    /// 配置引导临时只读探测地址集（40001-based）：与已应用点表合并读取，
+    /// 关闭引导时传空集清空；不改变已应用点表与解码视图。
+    SetProbeAddrs(Vec<u16>),
     SetViewIdx(usize),
     SetPaused(bool),
     SetAllowLiveWrite(bool),
@@ -69,6 +73,8 @@ pub fn spawn_poller(
                 let mut regs = RegisterMap::new();
                 let mut prev_regs = RegisterMap::new();
                 let mut live_ctx: Option<tokio_modbus::client::Context> = None;
+                // 配置引导临时探测地址集（40001-based），与已应用点表合并读取
+                let mut probe_addrs: BTreeSet<u16> = BTreeSet::new();
 
                 loop {
                     let poll_ms = match &source {
@@ -117,6 +123,9 @@ pub fn spawn_poller(
                                     // 下一拍直接用新点表解码，历史曲线由 UI 侧重新解码保留。
                                     table = t;
                                 }
+                                PollerCmd::SetProbeAddrs(addrs) => {
+                                    probe_addrs = addrs.into_iter().filter(|a| *a >= 40001).collect();
+                                }
                                 PollerCmd::SetViewIdx(idx) => {
                                     view_idx = idx;
                                     if !regs.is_empty() && !table.is_empty() {
@@ -156,7 +165,10 @@ pub fn spawn_poller(
 
                             // 先连接设备：没有点表时也建立连接并保持连接状态，
                             // 只是不读取寄存器、不产生数据帧，等待用户导入点表或应用手动配置。
+                            // 配置引导打开时即使无点表也会按临时探测地址读取并输出探测帧。
                             let has_table = !table.is_empty();
+                            let has_probe = !probe_addrs.is_empty();
+                            let has_any_read = has_table || has_probe;
 
                             match &source {
                                 SourceConfig::Disconnected => continue,
@@ -192,16 +204,20 @@ pub fn spawn_poller(
                                             }
                                         }
                                     }
-                                    if !has_table {
+                                    if !has_any_read {
                                         continue;
                                     }
                                     if let Some(ctx) = live_ctx.as_mut() {
-                                        match poll_ranges(ctx, &table, *timeout_ms).await {
+                                        match poll_ranges(ctx, &table, &probe_addrs, *timeout_ms).await {
                                             Ok(map) => {
                                                 tick += 1;
                                                 prev_regs = regs.clone();
                                                 regs = map;
-                                                let frame = decode_frame(&table, view_idx, &regs, &prev_regs, tick);
+                                                let frame = if has_table {
+                                                    decode_frame(&table, view_idx, &regs, &prev_regs, tick)
+                                                } else {
+                                                    probe_frame(&regs, &prev_regs, tick)
+                                                };
                                                 let _ = ev_tx.send(PollerEvent::Frame(frame));
                                             }
                                             Err(err) => {
@@ -256,16 +272,20 @@ pub fn spawn_poller(
                                             }
                                         }
                                     }
-                                    if !has_table {
+                                    if !has_any_read {
                                         continue;
                                     }
                                     if let Some(ctx) = live_ctx.as_mut() {
-                                        match poll_ranges(ctx, &table, *timeout_ms).await {
+                                        match poll_ranges(ctx, &table, &probe_addrs, *timeout_ms).await {
                                             Ok(map) => {
                                                 tick += 1;
                                                 prev_regs = regs.clone();
                                                 regs = map;
-                                                let frame = decode_frame(&table, view_idx, &regs, &prev_regs, tick);
+                                                let frame = if has_table {
+                                                    decode_frame(&table, view_idx, &regs, &prev_regs, tick)
+                                                } else {
+                                                    probe_frame(&regs, &prev_regs, tick)
+                                                };
                                                 let _ = ev_tx.send(PollerEvent::Frame(frame));
                                             }
                                             Err(err) => {
@@ -375,11 +395,13 @@ fn connect_rtu(
 async fn poll_ranges(
     ctx: &mut tokio_modbus::client::Context,
     table: &BmsPointTable,
+    probe_addrs: &BTreeSet<u16>,
     timeout_ms: u64,
 ) -> Result<RegisterMap> {
-    let ranges = table.coalesce_read_ranges(8, 120);
+    let table_addrs = table.all_addresses();
     let mut map = RegisterMap::new();
-    for r in ranges {
+    // 1) 已应用点表的地址：读取失败视为通讯异常（触发重连）
+    for r in crate::model::coalesce_addr_set(table_addrs.clone(), 8, 120) {
         let words = tokio::time::timeout(
             Duration::from_millis(timeout_ms.max(200)),
             ctx.read_holding_registers(r.pdu_offset(), r.count),
@@ -390,6 +412,24 @@ async fn poll_ranges(
         .map_err(|exc| anyhow::anyhow!("Modbus 异常码: {:?}", exc))?;
         for (i, w) in words.into_iter().enumerate() {
             map.insert(r.start_addr + i as u16, w);
+        }
+    }
+    // 2) 配置引导临时探测地址：仅读尚未覆盖的地址，单段失败不影响主轮询
+    let extra: BTreeSet<u16> = probe_addrs
+        .iter()
+        .copied()
+        .filter(|a| *a >= 40001 && !table_addrs.contains(a))
+        .collect();
+    for r in crate::model::coalesce_addr_set(extra, 8, 120) {
+        let res = tokio::time::timeout(
+            Duration::from_millis(timeout_ms.max(200)),
+            ctx.read_holding_registers(r.pdu_offset(), r.count),
+        )
+        .await;
+        if let Ok(Ok(Ok(words))) = res {
+            for (i, w) in words.into_iter().enumerate() {
+                map.insert(r.start_addr + i as u16, w);
+            }
         }
     }
     Ok(map)
@@ -547,5 +587,85 @@ mod tests {
         assert_eq!(g.chambers.len(), 12);
         assert_eq!(g.active_ch_num, 1);
         assert_eq!(g.active_pulse_val, 3);
+    }
+
+    #[test]
+    fn test_probe_addrs_read_without_table_and_merge_with_table() {
+        // 寄存器表：40001=11, 40009=22, 40015=33, 40020=0b101
+        let mut regs = vec![0u16; 40];
+        regs[0] = 11;
+        regs[8] = 22;
+        regs[14] = 33;
+        regs[19] = 0b101;
+        let (port, stop) = spawn_mock_modbus_slave(regs);
+
+        let (cmd_tx, mut ev_rx) = spawn_poller(BmsPointTable::default());
+        let _ = cmd_tx.send(PollerCmd::Connect(SourceConfig::ModbusTcp {
+            host: "127.0.0.1".into(),
+            port,
+            slave_id: 1,
+            poll_ms: 60,
+            timeout_ms: 600,
+        }));
+
+        // 1) 尚未应用点表，仅下发向导临时探测地址：应输出只含寄存器快照的探测帧
+        let _ = cmd_tx.send(PollerCmd::SetProbeAddrs(vec![40001, 40009, 40015]));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut probe = None;
+        while std::time::Instant::now() < deadline {
+            match ev_rx.try_recv() {
+                Ok(PollerEvent::Frame(f)) if f.groups.is_empty() && f.analogs.is_empty() => {
+                    if f.registers.get(&40001) == Some(&11) {
+                        probe = Some(f);
+                        break;
+                    }
+                }
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        let probe = probe.expect("无点表时向导探测地址应能读到实时寄存器");
+        assert_eq!(probe.registers.get(&40001), Some(&11));
+        assert_eq!(probe.registers.get(&40009), Some(&22));
+        assert_eq!(probe.registers.get(&40015), Some(&33));
+        assert!(probe.reg_descs.is_empty());
+
+        // 2) 应用旧点表（只含 40020）后，探测地址 40001 仍应被合并读取
+        let _ = cmd_tx.send(PollerCmd::SetTable(sample_table()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut merged = None;
+        while std::time::Instant::now() < deadline {
+            match ev_rx.try_recv() {
+                Ok(PollerEvent::Frame(f)) if !f.groups.is_empty() => {
+                    if f.registers.get(&40001) == Some(&11) {
+                        merged = Some(f);
+                        break;
+                    }
+                }
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        let merged = merged.expect("已有旧点表时，向导新填地址也应合并读取");
+        assert_eq!(merged.registers.get(&40001), Some(&11));
+        assert_eq!(merged.registers.get(&40020), Some(&0b101));
+
+        // 3) 清空探测地址后不再读取 40001
+        let _ = cmd_tx.send(PollerCmd::SetProbeAddrs(Vec::new()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut cleared = false;
+        while std::time::Instant::now() < deadline {
+            match ev_rx.try_recv() {
+                Ok(PollerEvent::Frame(f)) if !f.groups.is_empty() => {
+                    if !f.registers.contains_key(&40001) {
+                        cleared = true;
+                        break;
+                    }
+                }
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert!(cleared, "关闭向导后应停止读取临时探测地址");
+
+        let _ = cmd_tx.send(PollerCmd::Disconnect);
+        stop.store(true, Ordering::Relaxed);
     }
 }

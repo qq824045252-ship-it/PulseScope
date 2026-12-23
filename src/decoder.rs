@@ -41,6 +41,23 @@ fn eval_pair_state(active_sig: Option<bool>, rest_sig: Option<bool>) -> PoppetSt
     }
 }
 
+/// 配置引导临时探测帧：尚未应用任何点表时，仅携带原始寄存器快照供向导第 2 步实时显示 DEC/HEX/Bit。
+pub fn probe_frame(regs: &RegisterMap, prev_regs: &RegisterMap, tick: u64) -> DecodedFrame {
+    let timestamp = Local::now().format("%H:%M:%S%.3f").to_string();
+    DecodedFrame {
+        tick,
+        is_preview: false,
+        timestamp,
+        running: None,
+        registers: regs.clone(),
+        prev_registers: prev_regs.clone(),
+        reg_descs: Vec::new(),
+        analogs: Vec::new(),
+        groups: Vec::new(),
+        anomalies: Vec::new(),
+    }
+}
+
 /// 生成待机预览帧（导入点表后、连接 PLC 前即可直观看到解析出的箱体/阀门/寄存器结构）
 pub fn preview_frame(table: &BmsPointTable, view_idx: usize) -> Option<DecodedFrame> {
     if table.is_empty() || table.views.is_empty() {
@@ -99,14 +116,11 @@ pub fn decode_frame(
     let mut groups = Vec::new();
     if let Some(view) = table.views.get(view_idx).or_else(|| table.views.first()) {
         for spec in &view.groups {
-            let polarity = if spec.poppet_polarity != PoppetPolarity::EnergizeToClose {
-                spec.poppet_polarity
-            } else {
-                table.poppet_polarity
-            };
+            // 每路分组自带极性（向导/点表生成时已写入），不再回退读全局 table.poppet_polarity，
+            // 否则多路离线混合极性时默认极性的路会被第 1 路的反向极性静默覆盖。
             groups.push(decode_group(
                 spec,
-                polarity,
+                spec.poppet_polarity,
                 regs,
                 &mut mark_reg,
                 &mut anomalies,
@@ -396,6 +410,7 @@ fn decode_group(
                 name: spec.name.clone(),
                 is_offline: true,
                 pulse_is_bitmap,
+                mismatch_timeout_ms: spec.mismatch_timeout_ms,
                 poppet_addr_label: format_addr_set(&poppet_addrs),
                 pulse_addr_label: format_addr_set(&pulse_addrs),
                 has_coil_on,
@@ -489,6 +504,7 @@ fn decode_group(
                 name: spec.name.clone(),
                 is_offline: false,
                 pulse_is_bitmap,
+                mismatch_timeout_ms: spec.mismatch_timeout_ms,
                 poppet_addr_label: format_addr_set(&ch_addrs),
                 pulse_addr_label: format_addr_set(&pulse_addrs),
                 has_coil_on: false,
@@ -566,6 +582,7 @@ fn decode_group(
                 name: spec.name.clone(),
                 is_offline: false,
                 pulse_is_bitmap,
+                mismatch_timeout_ms: spec.mismatch_timeout_ms,
                 poppet_addr_label: cb.addr.to_string(),
                 pulse_addr_label: format_addr_set(&pulse_addrs),
                 has_coil_on: false,
@@ -710,7 +727,12 @@ mod tests {
     #[test]
     fn test_poppet_reverse_polarity_energize_to_open() {
         let mut table = table_with_poppet_and_bitmap_pulse();
-        table.poppet_polarity = PoppetPolarity::EnergizeToOpen;
+        // 极性为每路分组自带属性（不再回退读 table.poppet_polarity）
+        for v in &mut table.views {
+            for g in &mut v.groups {
+                g.poppet_polarity = PoppetPolarity::EnergizeToOpen;
+            }
+        }
         let mut regs = RegisterMap::new();
         // 反向极性：得电(40020:0)=1、失电(40021:0)=0 => 打开(Open)
         regs.insert(40020, 1);

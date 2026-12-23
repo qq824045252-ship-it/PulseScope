@@ -637,7 +637,15 @@ pub fn render_right_drawer(
                                 );
                             }
                             usage = usage.child(chips);
-                            if table.group_options.iter().any(|o| o.key == "poppet") {
+                            for (gi, opt) in table.group_options.iter().enumerate() {
+                                let (on_key, off_key) = crate::model::poppet_signal_keys(&opt.key);
+                                let is_poppet = matches!(
+                                    opt.group.chamber_source,
+                                    crate::model::ChamberSource::PoppetBitmap { .. }
+                                );
+                                if !is_poppet {
+                                    continue;
+                                }
                                 let mut sig_row = div()
                                     .flex()
                                     .flex_row()
@@ -648,24 +656,37 @@ pub fn render_right_drawer(
                                     .child(
                                         div()
                                             .text_color(rgb(0x94a3b8))
-                                            .child("提升阀线圈信号（可单独勾选）"),
+                                            .child(format!(
+                                                "{} 提升阀线圈信号（可单独勾选）",
+                                                opt.group.name
+                                            )),
                                     );
                                 for (si, (sig_key, sig_label)) in
-                                    [("poppet_on", "得电"), ("poppet_off", "失电")]
+                                    [(on_key, "得电"), (off_key, "失电")]
                                         .into_iter()
                                         .enumerate()
                                 {
-                                    let enabled = table.enabled_signals.contains(sig_key);
-                                    let addr_hint = match sig_key {
-                                        "poppet_on" => table.poppet_coil_on.values().map(|b| b.addr).min(),
-                                        _ => table.poppet_coil_off.values().map(|b| b.addr).min(),
+                                    let enabled = table.enabled_signals.contains(&sig_key);
+                                    let addr_hint = match &opt.group.chamber_source {
+                                        crate::model::ChamberSource::PoppetBitmap {
+                                            coil_on,
+                                            coil_off,
+                                            ..
+                                        } => {
+                                            if si == 0 {
+                                                coil_on.values().map(|b| b.addr).min()
+                                            } else {
+                                                coil_off.values().map(|b| b.addr).min()
+                                            }
+                                        }
+                                        _ => None,
                                     }
                                     .map(|a| format!(" {}", a))
                                     .unwrap_or_default();
-                                    let key = sig_key.to_string();
+                                    let key = sig_key.clone();
                                     sig_row = sig_row.child(
                                         dark_btn(
-                                            ("poppet-sig", si),
+                                            ("poppet-sig", gi * 10 + si),
                                             format!("{} {}{}", if enabled { "✓" } else { "○" }, sig_label, addr_hint),
                                             if enabled { BtnStyle::Primary } else { BtnStyle::Normal },
                                         )

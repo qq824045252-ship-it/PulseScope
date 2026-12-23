@@ -58,56 +58,82 @@ fn count_poppet_pair(
     Some((active_cnt, rest_cnt, trans_cnt, conf_cnt, max_ch))
 }
 
-/// 按点表实际配置的信号独立生成提升阀常驻摘要（绝不把得电/失电改名叫开/关到位，双信号并存时并排展示）
-fn summarize_global_poppets(table: &BmsPointTable, frame: &DecodedFrame) -> Vec<(String, bool)> {
+/// 按实际解码出的离线分组汇总提升阀线圈/限位常驻摘要（不硬编码 `poppet` 分组键，
+/// 向导生成的 `lane-1` / `lane-2` 等多路离线分组同样能显示顶部汇总胶囊）。
+fn summarize_global_poppets(_table: &BmsPointTable, frame: &DecodedFrame) -> Vec<(String, bool)> {
     let mut pills = Vec::new();
-    // 未勾选提升阀分组时，不得在顶部摘要中出现任何提升阀信息
-    if !table.enabled_groups.contains("poppet") {
-        return pills;
-    }
-    let empty = BTreeMap::new();
-    let coil_on = if table.enabled_signals.contains("poppet_on") {
-        &table.poppet_coil_on
-    } else {
-        &empty
-    };
-    let coil_off = if table.enabled_signals.contains("poppet_off") {
-        &table.poppet_coil_off
-    } else {
-        &empty
-    };
+    let mut coil_on_c = 0u16;
+    let mut coil_off_c = 0u16;
+    let mut coil_trans_c = 0u16;
+    let mut coil_conf_c = 0u16;
+    let mut coil_max_ch = 0u16;
+    let mut has_coil = false;
+    let mut limit_open_c = 0u16;
+    let mut limit_close_c = 0u16;
+    let mut limit_trans_c = 0u16;
+    let mut limit_conf_c = 0u16;
+    let mut limit_max_ch = 0u16;
+    let mut has_limit = false;
 
-    if let Some((on_c, off_c, trans_c, conf_c, max_ch)) =
-        count_poppet_pair(coil_on, coil_off, frame)
-    {
-        if frame.is_preview {
-            pills.push((format!("提升阀线圈({}箱): 待机", max_ch), false));
-        } else {
-            let mut s = format!("线圈: 得电 {} · 失电 {}", on_c, off_c);
-            if trans_c > 0 {
-                s.push_str(&format!(" · 00 {}", trans_c));
+    for g in &frame.groups {
+        if !g.is_offline {
+            continue;
+        }
+        if g.has_coil_on || g.has_coil_off {
+            has_coil = true;
+            coil_max_ch = coil_max_ch.max(g.chambers.len() as u16);
+            for ch in &g.chambers {
+                match ch.coil_state {
+                    PoppetState::Closed => coil_on_c += 1,
+                    PoppetState::Open => coil_off_c += 1,
+                    PoppetState::Transition => coil_trans_c += 1,
+                    PoppetState::Conflict => coil_conf_c += 1,
+                    PoppetState::None => {}
+                }
             }
-            if conf_c > 0 {
-                s.push_str(&format!(" · 冲突 {}", conf_c));
+        }
+        if g.has_limit_open || g.has_limit_close {
+            has_limit = true;
+            limit_max_ch = limit_max_ch.max(g.chambers.len() as u16);
+            for ch in &g.chambers {
+                match ch.limit_state {
+                    PoppetState::Closed => limit_close_c += 1,
+                    PoppetState::Open => limit_open_c += 1,
+                    PoppetState::Transition => limit_trans_c += 1,
+                    PoppetState::Conflict => limit_conf_c += 1,
+                    PoppetState::None => {}
+                }
             }
-            pills.push((s, conf_c > 0));
         }
     }
 
-    if let Some((close_c, open_c, trans_c, conf_c, max_ch)) =
-        count_poppet_pair(&table.poppet_limit_close, &table.poppet_limit_open, frame)
-    {
+    if has_coil {
         if frame.is_preview {
-            pills.push((format!("提升阀限位({}箱): 待机", max_ch), false));
+            pills.push((format!("提升阀线圈({}箱): 待机", coil_max_ch), false));
         } else {
-            let mut s = format!("限位: 开到位 {} · 关到位 {}", open_c, close_c);
-            if trans_c > 0 {
-                s.push_str(&format!(" · 过渡 {}", trans_c));
+            let mut s = format!("线圈: 得电 {} · 失电 {}", coil_on_c, coil_off_c);
+            if coil_trans_c > 0 {
+                s.push_str(&format!(" · 00 {}", coil_trans_c));
             }
-            if conf_c > 0 {
-                s.push_str(&format!(" · 冲突 {}", conf_c));
+            if coil_conf_c > 0 {
+                s.push_str(&format!(" · 冲突 {}", coil_conf_c));
             }
-            pills.push((s, conf_c > 0));
+            pills.push((s, coil_conf_c > 0));
+        }
+    }
+
+    if has_limit {
+        if frame.is_preview {
+            pills.push((format!("提升阀限位({}箱): 待机", limit_max_ch), false));
+        } else {
+            let mut s = format!("限位: 开到位 {} · 关到位 {}", limit_open_c, limit_close_c);
+            if limit_trans_c > 0 {
+                s.push_str(&format!(" · 过渡 {}", limit_trans_c));
+            }
+            if limit_conf_c > 0 {
+                s.push_str(&format!(" · 冲突 {}", limit_conf_c));
+            }
+            pills.push((s, limit_conf_c > 0));
         }
     }
 
@@ -675,6 +701,7 @@ pub fn render_schematic(
     if !table.group_options.is_empty()
         && table.enabled_groups.len() >= table.group_options.len()
         && table.views.first().map(|v| !v.groups.is_empty()).unwrap_or(false)
+        && table.views.first().map(|v| v.id != "wizard").unwrap_or(true)
     {
         scroll_body = scroll_body.child(render_default_enabled_banner(cx));
     }
@@ -818,6 +845,9 @@ pub fn render_schematic(
         for ch in &group.chambers {
             let border = if frame.is_preview {
                 rgb(0x1f2937)
+            } else if ch.action_limit_mismatch {
+                // 动作与限位稳态不一致：优先用醒目告警色标出箱体卡片
+                rgb(0xf43f5e)
             } else {
                 match ch.poppet_state {
                     PoppetState::Conflict => rgb(0xf43f5e),
@@ -862,6 +892,31 @@ pub fn render_schematic(
                             }),
                     ),
             );
+
+            // 动作与限位稳态不一致：在箱体卡片上直接标出，现场一眼定位
+            if !frame.is_preview && ch.action_limit_mismatch {
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_1()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(0x881337))
+                        .border_1()
+                        .border_color(rgb(0xf43f5e))
+                        .text_xs()
+                        .text_color(rgb(0xfecdd3))
+                        .child("动作≠限位")
+                        .child(format!(
+                            "{} / {}",
+                            crate::history::coil_state_label(ch.coil_state),
+                            crate::history::limit_state_label(ch.limit_state)
+                        )),
+                );
+            }
 
             if group.is_offline {
                 // 1. 线圈独立行（仅当点表含得电/失电时显示）

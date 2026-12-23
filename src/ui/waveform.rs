@@ -58,8 +58,8 @@ struct TrackDef {
 pub enum DisableAction {
     /// 取消勾选某个模拟量信号
     Analog(u16),
-    /// 取消勾选提升阀线圈信号（poppet_on / poppet_off）
-    Signal(&'static str),
+    /// 取消勾选提升阀线圈信号（`poppet_on` / `poppet_off` 或按分组隔离的 `<group>:poppet_on`）
+    Signal(String),
     /// 取消勾选某个分组（提升阀 / A列箱体 / B列箱体 / 左岸 / 右岸 / 箱体）
     Group(String),
 }
@@ -71,7 +71,7 @@ fn enabled_group_keys(table: &BmsPointTable) -> Vec<String> {
         if !table.enabled_groups.contains(&opt.key) {
             continue;
         }
-        if opt.key == "poppet" {
+        if matches!(opt.group.chamber_source, ChamberSource::PoppetBitmap { .. }) {
             // 与 refresh_dynamic_views 相同：线圈信号全部取消且无其他信号时该分组不生成
             let has_any = match &opt.group.chamber_source {
                 ChamberSource::PoppetBitmap {
@@ -82,8 +82,9 @@ fn enabled_group_keys(table: &BmsPointTable) -> Vec<String> {
                     cmd_down,
                     cmd_up,
                 } => {
-                    (table.enabled_signals.contains("poppet_on") && !coil_on.is_empty())
-                        || (table.enabled_signals.contains("poppet_off") && !coil_off.is_empty())
+                    let (on_key, off_key) = crate::model::poppet_signal_keys(&opt.key);
+                    (table.enabled_signals.contains(&on_key) && !coil_on.is_empty())
+                        || (table.enabled_signals.contains(&off_key) && !coil_off.is_empty())
                         || !limit_open.is_empty()
                         || !limit_close.is_empty()
                         || !cmd_down.is_empty()
@@ -195,7 +196,9 @@ fn build_tracks(table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<Tra
                         "未得电".into()
                     },
                     kind: TrackKind::GroupCoilOn(gi),
-                    disable: Some(DisableAction::Signal("poppet_on")),
+                    disable: group_key
+                        .as_deref()
+                        .map(|k| DisableAction::Signal(crate::model::poppet_signal_keys(k).0)),
                 });
             }
             if g.has_coil_off {
@@ -214,7 +217,9 @@ fn build_tracks(table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<Tra
                         format!("{}#失电降", g.coil_off_dropped_ch)
                     },
                     kind: TrackKind::GroupCoilOff(gi),
-                    disable: Some(DisableAction::Signal("poppet_off")),
+                    disable: group_key
+                        .as_deref()
+                        .map(|k| DisableAction::Signal(crate::model::poppet_signal_keys(k).1)),
                 });
             }
             if g.has_limit_close {
@@ -311,11 +316,7 @@ fn build_tracks(table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<Tra
         if has_pulse {
             out.push(TrackDef {
                 key: format!("g{}:pulse", gi),
-                label: if g.is_offline {
-                    "共用脉冲阀".into()
-                } else {
-                    format!("{} 脉冲阀", short)
-                },
+                label: format!("{} 脉冲阀", short),
                 color: rgb(0x38bdf8),
                 is_analog: false,
                 live_text: if f.is_preview {

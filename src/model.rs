@@ -50,6 +50,37 @@ impl ReadRange {
     }
 }
 
+/// 将一组 40001-based 寄存器地址合并为连续 FC03 读段（相邻间隔 <= max_gap 且总长 <= max_words）。
+pub fn coalesce_addr_set(
+    addrs: BTreeSet<u16>,
+    max_gap: u16,
+    max_words: u16,
+) -> Vec<ReadRange> {
+    let mut ranges: Vec<ReadRange> = Vec::new();
+    for addr in addrs {
+        if addr < 40001 {
+            continue;
+        }
+        if let Some(last) = ranges.last_mut() {
+            let end = last.end_addr();
+            if addr <= end {
+                continue;
+            }
+            let gap = addr - end - 1;
+            let new_count = addr - last.start_addr + 1;
+            if gap <= max_gap && new_count <= max_words {
+                last.count = new_count;
+                continue;
+            }
+        }
+        ranges.push(ReadRange {
+            start_addr: addr,
+            count: 1,
+        });
+    }
+    ranges
+}
+
 /// 数据驱动的箱体信号来源（完全由导入的 Excel 点表动态生成）
 #[derive(Debug, Clone)]
 pub enum ChamberSource {
@@ -87,6 +118,8 @@ pub struct GroupSpec {
     pub chamber_count: u16,
     pub valve_count: u16,
     pub poppet_polarity: PoppetPolarity,
+    /// 本路提升阀动作/限位不一致的宽限时间（ms），0 表示沿用全局默认
+    pub mismatch_timeout_ms: u64,
     pub chamber_source: ChamberSource,
     pub pulse_source: PulseSource,
 }
@@ -165,6 +198,21 @@ impl BmsPointTable {
     }
 }
 
+/// 提升阀线圈信号在 `enabled_signals` 中的键名。
+/// 兼容旧点表的 `poppet` 分组（`poppet_on` / `poppet_off`），
+/// 其余分组（如向导生成的 `lane-1` / `lane-2`）使用按分组隔离的键名，
+/// 避免多路离线时取消某一路线圈信号影响其他路。
+pub fn poppet_signal_keys(group_key: &str) -> (String, String) {
+    if group_key == "poppet" {
+        ("poppet_on".to_string(), "poppet_off".to_string())
+    } else {
+        (
+            format!("{}:poppet_on", group_key),
+            format!("{}:poppet_off", group_key),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogFilter {
     All,
@@ -225,6 +273,8 @@ pub struct GroupSnapshot {
     pub name: String,
     pub is_offline: bool,
     pub pulse_is_bitmap: bool,
+    /// 本路提升阀动作/限位不一致宽限（ms），0 表示沿用全局默认
+    pub mismatch_timeout_ms: u64,
     pub poppet_addr_label: String,
     pub pulse_addr_label: String,
     /// 各子信号是否在该点表中配置
