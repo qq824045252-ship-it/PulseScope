@@ -185,6 +185,7 @@ impl TimingStats {
         }
     }
 
+    #[allow(dead_code)]
     pub fn observe(&mut self, frame: &DecodedFrame) {
         if frame.is_preview || frame.groups.is_empty() {
             return;

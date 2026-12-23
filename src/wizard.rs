@@ -1,0 +1,1286 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Result, bail};
+
+use crate::excel::parse_address_cell;
+use crate::model::{
+    AnalogChannel, BitBinding, BmsPointTable, ChamberSource, GroupOption, GroupSpec, IndexBinding,
+    ParsedRowInfo, PoppetPolarity, PulseSource, ViewSpec,
+};
+use crate::point_config::bitmap_at;
+
+/// 清灰工艺模式（由人显式选择，软件不靠通用点表自动猜测）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleaningMode {
+    /// 离线喷吹：必有提升阀动作信号，可选状态限位信号
+    Offline,
+    /// 在线喷吹：箱体号 + 脉冲阀（或独立阀位），关闭提升阀联锁告警
+    Online,
+}
+
+impl CleaningMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Offline => "离线除尘器",
+            Self::Online => "在线除尘器",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::Online => "online",
+        }
+    }
+
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "offline" => Some(Self::Offline),
+            "online" => Some(Self::Online),
+            _ => None,
+        }
+    }
+}
+
+/// 提升阀动作信号形态（Bool）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoppetActionKind {
+    /// 单点 Bool（每箱 1 bit）
+    SingleBit,
+    /// 双点 Bool（每箱得电 + 失电 2 bit）
+    DualBit,
+}
+
+impl PoppetActionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SingleBit => "单点 Bool",
+            Self::DualBit => "双点 Bool (得/失电)",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleBit => "single",
+            Self::DualBit => "dual",
+        }
+    }
+
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "single" => Some(Self::SingleBit),
+            "dual" => Some(Self::DualBit),
+            _ => None,
+        }
+    }
+}
+
+/// 提升阀状态信号形态（限位 Bool，可选）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoppetStatusKind {
+    /// 无状态限位信号
+    None,
+    /// 仅关到位单限位 Bool
+    SingleCloseLimit,
+    /// 开到位 + 关到位双限位 Bool
+    DualLimit,
+}
+
+impl PoppetStatusKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "无状态限位",
+            Self::SingleCloseLimit => "单限位 (关到位)",
+            Self::DualLimit => "双限位 (开/关到位)",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SingleCloseLimit => "single_close",
+            Self::DualLimit => "dual",
+        }
+    }
+
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "none" => Some(Self::None),
+            "single_close" => Some(Self::SingleCloseLimit),
+            "dual" => Some(Self::DualLimit),
+            _ => None,
+        }
+    }
+}
+
+/// 在线模式下的箱体号信号形态
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChamberSignalKind {
+    /// 箱体号 Int 寄存器（常用）
+    IntIndex,
+    /// 箱体号 Bool 位图
+    Bitmap,
+    /// 无独立箱体号（仅独立阀位矩阵可用）
+    None,
+}
+
+impl ChamberSignalKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IntIndex => "箱体号 Int",
+            Self::Bitmap => "箱体号 Bool",
+            Self::None => "无箱体号",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::IntIndex => "int",
+            Self::Bitmap => "bitmap",
+            Self::None => "none",
+        }
+    }
+
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "int" => Some(Self::IntIndex),
+            "bitmap" => Some(Self::Bitmap),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// 脉冲阀喷吹信号形态
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PulseSignalKind {
+    /// 脉冲阀号 Int 寄存器
+    IntIndex,
+    /// 共用阀号 Bool 位图（常用，N+M）
+    SharedBitmap,
+    /// 独立阀位 Bool 矩阵（N×M，较少见但保留）
+    MatrixBitmap,
+}
+
+impl PulseSignalKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IntIndex => "脉冲阀 Int",
+            Self::SharedBitmap => "共用阀号 Bool",
+            Self::MatrixBitmap => "独立阀位 Bool",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::IntIndex => "int",
+            Self::SharedBitmap => "shared_bitmap",
+            Self::MatrixBitmap => "matrix_bitmap",
+        }
+    }
+
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "int" => Some(Self::IntIndex),
+            "shared_bitmap" => Some(Self::SharedBitmap),
+            "matrix_bitmap" => Some(Self::MatrixBitmap),
+            _ => None,
+        }
+    }
+}
+
+/// 单路清灰配置（单路 = 1 项，双路 = 2 项，多路 = 3..8 项）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WizardLaneConfig {
+    pub name: String,
+    pub mode: CleaningMode,
+    pub chamber_count: String,
+    pub valve_count: String,
+    // 离线：提升阀动作与状态
+    pub poppet_action_kind: PoppetActionKind,
+    pub poppet_polarity: PoppetPolarity,
+    pub poppet_on_addr: String,
+    pub poppet_off_addr: String,
+    pub poppet_status_kind: PoppetStatusKind,
+    pub poppet_open_addr: String,
+    pub poppet_close_addr: String,
+    pub mismatch_timeout_ms: String,
+    // 在线：箱体号
+    pub chamber_kind: ChamberSignalKind,
+    pub chamber_addr: String,
+    // 共用：脉冲阀
+    pub pulse_kind: PulseSignalKind,
+    pub pulse_addr: String,
+}
+
+impl WizardLaneConfig {
+    pub fn new_lane(index: usize, mode: CleaningMode) -> Self {
+        let name = lane_default_name(index);
+        let (chamber_count, valve_count, pulse_kind) = match mode {
+            CleaningMode::Offline => ("12".into(), "13".into(), PulseSignalKind::SharedBitmap),
+            CleaningMode::Online => ("12".into(), "13".into(), PulseSignalKind::IntIndex),
+        };
+        Self {
+            name,
+            mode,
+            chamber_count,
+            valve_count,
+            poppet_action_kind: PoppetActionKind::DualBit,
+            poppet_polarity: PoppetPolarity::EnergizeToClose,
+            poppet_on_addr: String::new(),
+            poppet_off_addr: String::new(),
+            poppet_status_kind: PoppetStatusKind::None,
+            poppet_open_addr: String::new(),
+            poppet_close_addr: String::new(),
+            mismatch_timeout_ms: "3000".into(),
+            chamber_kind: ChamberSignalKind::IntIndex,
+            chamber_addr: String::new(),
+            pulse_kind,
+            pulse_addr: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WizardAnalogItem {
+    pub name: String,
+    pub addr: String,
+    pub enabled: bool,
+}
+
+/// 方案 B 三步紧凑引导配置档案
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WizardProfile {
+    pub lanes: Vec<WizardLaneConfig>,
+    /// 多路时默认各路采用相同在线/离线模式，取消勾选后每路独立
+    pub uniform_mode: bool,
+    pub analogs: Vec<WizardAnalogItem>,
+}
+
+impl Default for WizardProfile {
+    fn default() -> Self {
+        Self::default_single()
+    }
+}
+
+pub fn lane_default_name(index: usize) -> String {
+    let letter = (b'A' + (index.min(25) as u8)) as char;
+    format!("{} 路", letter)
+}
+
+fn default_analogs() -> Vec<WizardAnalogItem> {
+    vec![
+        WizardAnalogItem { name: "粉尘".into(), addr: String::new(), enabled: true },
+        WizardAnalogItem { name: "静电".into(), addr: String::new(), enabled: true },
+        WizardAnalogItem { name: "压力 1".into(), addr: String::new(), enabled: true },
+        WizardAnalogItem { name: "压力 2".into(), addr: String::new(), enabled: false },
+        WizardAnalogItem { name: "压力 3".into(), addr: String::new(), enabled: false },
+        WizardAnalogItem { name: "压力 4".into(), addr: String::new(), enabled: false },
+    ]
+}
+
+fn bitmap_first_addr_and_len(map: &BTreeMap<u16, BitBinding>) -> Option<(String, u16)> {
+    let (&min_k, first) = map.iter().next()?;
+    let max_k = *map.keys().max()?;
+    Some((format!("{}:{}", first.addr, first.bit), max_k.saturating_sub(min_k) + 1))
+}
+
+impl WizardProfile {
+    pub fn default_single() -> Self {
+        Self {
+            lanes: vec![WizardLaneConfig::new_lane(0, CleaningMode::Offline)],
+            uniform_mode: true,
+            analogs: default_analogs(),
+        }
+    }
+
+    /// 调整路数（1 = 单路，2 = 双路，3..=8 = 多路）
+    pub fn set_lane_count(&mut self, count: usize) {
+        let target = count.clamp(1, 8);
+        let base_mode = self
+            .lanes
+            .first()
+            .map(|l| l.mode)
+            .unwrap_or(CleaningMode::Offline);
+        while self.lanes.len() < target {
+            let idx = self.lanes.len();
+            self.lanes.push(WizardLaneConfig::new_lane(idx, base_mode));
+        }
+        self.lanes.truncate(target);
+    }
+
+    pub fn set_all_lanes_mode(&mut self, mode: CleaningMode) {
+        for lane in &mut self.lanes {
+            lane.mode = mode;
+            if lane.pulse_addr.trim().is_empty() {
+                lane.pulse_kind = match mode {
+                    CleaningMode::Offline => PulseSignalKind::SharedBitmap,
+                    CleaningMode::Online => PulseSignalKind::IntIndex,
+                };
+            }
+        }
+    }
+
+    /// 仅从通用点表地址字典预填候选地址与模拟量，绝不替人自动切换离线/在线模式。
+    pub fn prefill_from_dictionary(&mut self, dict: &BmsPointTable) {
+        // 1. 预填模拟量
+        if !dict.analogs.is_empty() {
+            self.analogs = dict
+                .analogs
+                .iter()
+                .map(|a| WizardAnalogItem {
+                    name: a.name.clone(),
+                    addr: a.addr.to_string(),
+                    enabled: true,
+                })
+                .collect();
+        }
+
+        // 2. 按各路当前已选模式与信号类型预填对应候选地址
+        for (idx, lane) in self.lanes.iter_mut().enumerate() {
+            match lane.mode {
+                CleaningMode::Offline => {
+                    if idx == 0 {
+                        if let Some((addr, len)) = bitmap_first_addr_and_len(&dict.poppet_coil_on) {
+                            lane.poppet_on_addr = addr;
+                            lane.chamber_count = len.to_string();
+                        }
+                        if let Some((addr, _)) = bitmap_first_addr_and_len(&dict.poppet_coil_off) {
+                            lane.poppet_off_addr = addr;
+                            lane.poppet_action_kind = PoppetActionKind::DualBit;
+                        } else if !dict.poppet_coil_on.is_empty() {
+                            lane.poppet_action_kind = PoppetActionKind::SingleBit;
+                        }
+                        if let Some((addr, _)) = bitmap_first_addr_and_len(&dict.poppet_limit_open) {
+                            lane.poppet_open_addr = addr;
+                        }
+                        if let Some((addr, _)) = bitmap_first_addr_and_len(&dict.poppet_limit_close) {
+                            lane.poppet_close_addr = addr;
+                        }
+                        if !dict.poppet_limit_open.is_empty() && !dict.poppet_limit_close.is_empty()
+                        {
+                            lane.poppet_status_kind = PoppetStatusKind::DualLimit;
+                        } else if !dict.poppet_limit_close.is_empty() {
+                            lane.poppet_status_kind = PoppetStatusKind::SingleCloseLimit;
+                        }
+                    }
+                    prefill_pulse(lane, idx, dict);
+                }
+                CleaningMode::Online => {
+                    match lane.chamber_kind {
+                        ChamberSignalKind::IntIndex => {
+                            let ch_idx = if idx == 0 {
+                                dict.chamber_a_idx.as_ref()
+                            } else if idx == 1 {
+                                dict.chamber_b_idx.as_ref()
+                            } else {
+                                None
+                            };
+                            if let Some(ci) = ch_idx {
+                                lane.chamber_addr = ci.addr.to_string();
+                                lane.chamber_count = ci.max_val.to_string();
+                            }
+                        }
+                        ChamberSignalKind::Bitmap => {
+                            let map = if idx == 0 {
+                                &dict.left_ch_bitmap
+                            } else if idx == 1 {
+                                &dict.right_ch_bitmap
+                            } else {
+                                &dict.left_ch_bitmap
+                            };
+                            if let Some((addr, len)) = bitmap_first_addr_and_len(map) {
+                                lane.chamber_addr = addr;
+                                lane.chamber_count = len.to_string();
+                            }
+                        }
+                        ChamberSignalKind::None => {}
+                    }
+                    prefill_pulse(lane, idx, dict);
+                }
+            }
+        }
+    }
+
+    /// 校验并生成可直接交由 `poller` / `decoder` / `history` 运行的 [`BmsPointTable`]，
+    /// 同时返回离线动作-限位不一致超时宽限（ms）。
+    pub fn to_point_table(&self, dict: Option<&BmsPointTable>) -> Result<(BmsPointTable, u64)> {
+        if self.lanes.is_empty() {
+            bail!("至少需要配置 1 路清灰通道");
+        }
+
+        let mut table = BmsPointTable {
+            source_name: match self.lanes.len() {
+                1 => "引导配置 · 单路".into(),
+                2 => "引导配置 · 双路".into(),
+                n => format!("引导配置 · {}路", n),
+            },
+            ..Default::default()
+        };
+        if let Some(d) = dict {
+            table.status_bits = d.status_bits.clone();
+            for sb in &d.status_bits {
+                table.effective_rows.push(ParsedRowInfo {
+                    desc: sb.desc.clone(),
+                    tag: "除尘器状态".into(),
+                    addr_str: format!("{}:{}", sb.addr, sb.bit),
+                    is_bitmap: true,
+                    note: String::new(),
+                });
+            }
+        }
+
+        // 1. 工艺模拟量
+        for a in &self.analogs {
+            if !a.enabled || a.addr.trim().is_empty() {
+                continue;
+            }
+            let (addr, bit) = parse_address_cell(a.addr.trim())
+                .ok_or_else(|| anyhow::anyhow!("模拟量「{}」地址无效: {}", a.name, a.addr))?;
+            if bit.is_some() {
+                bail!("模拟量「{}」应为 Int 寄存器地址: {}", a.name, a.addr);
+            }
+            table.analogs.push(AnalogChannel {
+                name: a.name.clone(),
+                addr,
+                note: String::new(),
+            });
+            table.enabled_analogs.insert(addr);
+            table.effective_rows.push(ParsedRowInfo {
+                desc: a.name.clone(),
+                tag: "工艺模拟量".into(),
+                addr_str: addr.to_string(),
+                is_bitmap: false,
+                note: String::new(),
+            });
+        }
+
+        let mut groups = Vec::with_capacity(self.lanes.len());
+        let mut group_options = Vec::with_capacity(self.lanes.len());
+        let mut enabled_groups = BTreeSet::new();
+        let mut enabled_signals = BTreeSet::new();
+        let mut mismatch_timeout_ms: u64 = 3000;
+
+        for (idx, lane) in self.lanes.iter().enumerate() {
+            let lane_name = if lane.name.trim().is_empty() {
+                lane_default_name(idx)
+            } else {
+                lane.name.trim().to_string()
+            };
+            let key = format!("lane-{}", idx + 1);
+            let n_ch = parse_u16_range(&lane.chamber_count, &format!("{} 箱数", lane_name), 1, 64)?;
+            let n_vl = parse_u16_range(&lane.valve_count, &format!("{} 阀数", lane_name), 1, 64)?;
+
+            let pulse_source = build_pulse_source(
+                &lane_name,
+                lane.pulse_kind,
+                &lane.pulse_addr,
+                n_ch,
+                n_vl,
+                dict,
+                &mut table,
+            )?;
+
+            let (chamber_source, display_name) = match lane.mode {
+                CleaningMode::Offline => {
+                    if let Ok(ms) = lane.mismatch_timeout_ms.trim().parse::<u64>() {
+                        mismatch_timeout_ms = ms.max(200);
+                    }
+                    let coil_on = build_bitmap_from_addr(
+                        &format!("{} 提升阀得电/动作", lane_name),
+                        &lane.poppet_on_addr,
+                        n_ch,
+                        dict.map(|d| &d.poppet_coil_on),
+                        &mut table,
+                        "提升阀动作(得电)",
+                    )?;
+                    let coil_off = match lane.poppet_action_kind {
+                        PoppetActionKind::SingleBit => BTreeMap::new(),
+                        PoppetActionKind::DualBit => build_bitmap_from_addr(
+                            &format!("{} 提升阀失电/动作", lane_name),
+                            &lane.poppet_off_addr,
+                            n_ch,
+                            dict.map(|d| &d.poppet_coil_off),
+                            &mut table,
+                            "提升阀动作(失电)",
+                        )?,
+                    };
+                    let (limit_open, limit_close) = match lane.poppet_status_kind {
+                        PoppetStatusKind::None => (BTreeMap::new(), BTreeMap::new()),
+                        PoppetStatusKind::SingleCloseLimit => (
+                            BTreeMap::new(),
+                            build_bitmap_from_addr(
+                                &format!("{} 提升阀关到位", lane_name),
+                                &lane.poppet_close_addr,
+                                n_ch,
+                                dict.map(|d| &d.poppet_limit_close),
+                                &mut table,
+                                "提升阀状态(关到位)",
+                            )?,
+                        ),
+                        PoppetStatusKind::DualLimit => (
+                            build_bitmap_from_addr(
+                                &format!("{} 提升阀开到位", lane_name),
+                                &lane.poppet_open_addr,
+                                n_ch,
+                                dict.map(|d| &d.poppet_limit_open),
+                                &mut table,
+                                "提升阀状态(开到位)",
+                            )?,
+                            build_bitmap_from_addr(
+                                &format!("{} 提升阀关到位", lane_name),
+                                &lane.poppet_close_addr,
+                                n_ch,
+                                dict.map(|d| &d.poppet_limit_close),
+                                &mut table,
+                                "提升阀状态(关到位)",
+                            )?,
+                        ),
+                    };
+                    if idx == 0 {
+                        table.poppet_polarity = lane.poppet_polarity;
+                        table.poppet_coil_on = coil_on.clone();
+                        table.poppet_coil_off = coil_off.clone();
+                        table.poppet_limit_open = limit_open.clone();
+                        table.poppet_limit_close = limit_close.clone();
+                    }
+                    if !coil_on.is_empty() {
+                        enabled_signals.insert("poppet_on".into());
+                    }
+                    if !coil_off.is_empty() {
+                        enabled_signals.insert("poppet_off".into());
+                    }
+                    (
+                        ChamberSource::PoppetBitmap {
+                            coil_on,
+                            coil_off,
+                            limit_open,
+                            limit_close,
+                            cmd_down: BTreeMap::new(),
+                            cmd_up: BTreeMap::new(),
+                        },
+                        format!("{} (离线) · {}箱×{}阀", lane_name, n_ch, n_vl),
+                    )
+                }
+                CleaningMode::Online => {
+                    let src = match lane.chamber_kind {
+                        ChamberSignalKind::IntIndex => {
+                            let (addr, bit) = parse_address_cell(lane.chamber_addr.trim())
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "{} 箱体号 Int 地址无效: {}",
+                                        lane_name,
+                                        lane.chamber_addr
+                                    )
+                                })?;
+                            if bit.is_some() {
+                                bail!("{} 箱体号为 Int 类型，不应带位号: {}", lane_name, lane.chamber_addr);
+                            }
+                            let bind = IndexBinding {
+                                addr,
+                                max_val: n_ch,
+                                base: 1,
+                            };
+                            if idx == 0 {
+                                table.chamber_a_idx = Some(bind.clone());
+                            } else if idx == 1 {
+                                table.chamber_b_idx = Some(bind.clone());
+                            }
+                            table.effective_rows.push(ParsedRowInfo {
+                                desc: format!("{} 箱体号（1～{}）", lane_name, n_ch),
+                                tag: "箱体号(Int)".into(),
+                                addr_str: addr.to_string(),
+                                is_bitmap: false,
+                                note: String::new(),
+                            });
+                            ChamberSource::OnlineIndex(bind)
+                        }
+                        ChamberSignalKind::Bitmap => {
+                            let dict_map = dict.map(|d| {
+                                if idx == 1 && !d.right_ch_bitmap.is_empty() {
+                                    &d.right_ch_bitmap
+                                } else {
+                                    &d.left_ch_bitmap
+                                }
+                            });
+                            let map = build_bitmap_from_addr(
+                                &format!("{} 箱体号", lane_name),
+                                &lane.chamber_addr,
+                                n_ch,
+                                dict_map,
+                                &mut table,
+                                "箱体号(Bool)",
+                            )?;
+                            if idx == 0 {
+                                table.left_ch_bitmap = map.clone();
+                            } else if idx == 1 {
+                                table.right_ch_bitmap = map.clone();
+                            }
+                            ChamberSource::OnlineBitmap(map)
+                        }
+                        ChamberSignalKind::None => {
+                            if lane.pulse_kind != PulseSignalKind::MatrixBitmap {
+                                bail!(
+                                    "{} 选择「无箱体号」时，脉冲阀必须为「独立阀位 Bool」",
+                                    lane_name
+                                );
+                            }
+                            ChamberSource::OnlineBitmap(BTreeMap::new())
+                        }
+                    };
+                    (src, format!("{} (在线) · {}箱×{}阀", lane_name, n_ch, n_vl))
+                }
+            };
+
+            let spec = GroupSpec {
+                name: display_name,
+                chamber_count: n_ch,
+                valve_count: n_vl,
+                poppet_polarity: lane.poppet_polarity,
+                chamber_source,
+                pulse_source,
+            };
+            enabled_groups.insert(key.clone());
+            group_options.push(GroupOption {
+                key,
+                group: spec.clone(),
+            });
+            groups.push(spec);
+        }
+
+        let label = match groups.len() {
+            1 => "引导视图 · 单路".into(),
+            2 => "引导视图 · 双路".into(),
+            n => format!("引导视图 · {}路", n),
+        };
+        table.group_options = group_options;
+        table.enabled_groups = enabled_groups;
+        table.enabled_signals = enabled_signals;
+        table.views = vec![ViewSpec {
+            id: "wizard".into(),
+            label,
+            groups,
+        }];
+        Ok((table, mismatch_timeout_ms))
+    }
+
+    /// 零依赖导出为标准 JSON 文本，便于现场按厂区保存与复用引导方案。
+    pub fn to_json(&self) -> String {
+        let lanes_json = self
+            .lanes
+            .iter()
+            .map(|l| {
+                format!(
+                    r#"    {{"name":"{}","mode":"{}","chamber_count":"{}","valve_count":"{}","poppet_action_kind":"{}","poppet_polarity":"{}","poppet_on_addr":"{}","poppet_off_addr":"{}","poppet_status_kind":"{}","poppet_open_addr":"{}","poppet_close_addr":"{}","mismatch_timeout_ms":"{}","chamber_kind":"{}","chamber_addr":"{}","pulse_kind":"{}","pulse_addr":"{}"}}"#,
+                    esc_json(&l.name),
+                    l.mode.as_str(),
+                    esc_json(&l.chamber_count),
+                    esc_json(&l.valve_count),
+                    l.poppet_action_kind.as_str(),
+                    polarity_as_str(l.poppet_polarity),
+                    esc_json(&l.poppet_on_addr),
+                    esc_json(&l.poppet_off_addr),
+                    l.poppet_status_kind.as_str(),
+                    esc_json(&l.poppet_open_addr),
+                    esc_json(&l.poppet_close_addr),
+                    esc_json(&l.mismatch_timeout_ms),
+                    l.chamber_kind.as_str(),
+                    esc_json(&l.chamber_addr),
+                    l.pulse_kind.as_str(),
+                    esc_json(&l.pulse_addr),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let analogs_json = self
+            .analogs
+            .iter()
+            .map(|a| {
+                format!(
+                    r#"    {{"name":"{}","addr":"{}","enabled":{}}}"#,
+                    esc_json(&a.name),
+                    esc_json(&a.addr),
+                    a.enabled
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",\n");
+        format!(
+            "{{\n  \"version\": 1,\n  \"uniform_mode\": {},\n  \"lanes\": [\n{}\n  ],\n  \"analogs\": [\n{}\n  ]\n}}\n",
+            self.uniform_mode, lanes_json, analogs_json
+        )
+    }
+
+    /// 解析由 `to_json` 导出的引导方案文件。
+    pub fn from_json(raw: &str) -> Result<Self> {
+        let uniform_mode = extract_bool_field(raw, "uniform_mode").unwrap_or(true);
+        let lanes_block = extract_array_block(raw, "lanes")
+            .ok_or_else(|| anyhow::anyhow!("配置文件缺少 lanes 字段"))?;
+        let mut lanes = Vec::new();
+        for obj in split_top_objects(lanes_block) {
+            let mode = extract_str_field(obj, "mode")
+                .and_then(|s| CleaningMode::from_str(&s))
+                .ok_or_else(|| anyhow::anyhow!("lanes 项缺少有效 mode"))?;
+            let mut lane = WizardLaneConfig::new_lane(lanes.len(), mode);
+            if let Some(v) = extract_str_field(obj, "name") {
+                lane.name = v;
+            }
+            if let Some(v) = extract_str_field(obj, "chamber_count") {
+                lane.chamber_count = v;
+            }
+            if let Some(v) = extract_str_field(obj, "valve_count") {
+                lane.valve_count = v;
+            }
+            if let Some(v) = extract_str_field(obj, "poppet_action_kind")
+                .and_then(|s| PoppetActionKind::from_str(&s))
+            {
+                lane.poppet_action_kind = v;
+            }
+            if let Some(v) =
+                extract_str_field(obj, "poppet_polarity").and_then(|s| polarity_from_str(&s))
+            {
+                lane.poppet_polarity = v;
+            }
+            if let Some(v) = extract_str_field(obj, "poppet_on_addr") {
+                lane.poppet_on_addr = v;
+            }
+            if let Some(v) = extract_str_field(obj, "poppet_off_addr") {
+                lane.poppet_off_addr = v;
+            }
+            if let Some(v) = extract_str_field(obj, "poppet_status_kind")
+                .and_then(|s| PoppetStatusKind::from_str(&s))
+            {
+                lane.poppet_status_kind = v;
+            }
+            if let Some(v) = extract_str_field(obj, "poppet_open_addr") {
+                lane.poppet_open_addr = v;
+            }
+            if let Some(v) = extract_str_field(obj, "poppet_close_addr") {
+                lane.poppet_close_addr = v;
+            }
+            if let Some(v) = extract_str_field(obj, "mismatch_timeout_ms") {
+                lane.mismatch_timeout_ms = v;
+            }
+            if let Some(v) = extract_str_field(obj, "chamber_kind")
+                .and_then(|s| ChamberSignalKind::from_str(&s))
+            {
+                lane.chamber_kind = v;
+            }
+            if let Some(v) = extract_str_field(obj, "chamber_addr") {
+                lane.chamber_addr = v;
+            }
+            if let Some(v) =
+                extract_str_field(obj, "pulse_kind").and_then(|s| PulseSignalKind::from_str(&s))
+            {
+                lane.pulse_kind = v;
+            }
+            if let Some(v) = extract_str_field(obj, "pulse_addr") {
+                lane.pulse_addr = v;
+            }
+            lanes.push(lane);
+        }
+        if lanes.is_empty() {
+            bail!("配置文件 lanes 为空");
+        }
+
+        let mut analogs = Vec::new();
+        if let Some(analogs_block) = extract_array_block(raw, "analogs") {
+            for obj in split_top_objects(analogs_block) {
+                if let Some(name) = extract_str_field(obj, "name") {
+                    analogs.push(WizardAnalogItem {
+                        name,
+                        addr: extract_str_field(obj, "addr").unwrap_or_default(),
+                        enabled: extract_bool_field(obj, "enabled").unwrap_or(true),
+                    });
+                }
+            }
+        }
+        if analogs.is_empty() {
+            analogs = default_analogs();
+        }
+
+        Ok(Self {
+            lanes,
+            uniform_mode,
+            analogs,
+        })
+    }
+}
+
+fn prefill_pulse(lane: &mut WizardLaneConfig, idx: usize, dict: &BmsPointTable) {
+    match lane.pulse_kind {
+        PulseSignalKind::IntIndex => {
+            let p_idx = if idx == 0 {
+                dict.pulse_a_idx.as_ref()
+            } else if idx == 1 {
+                dict.pulse_b_idx.as_ref()
+            } else {
+                None
+            };
+            if let Some(pi) = p_idx {
+                lane.pulse_addr = pi.addr.to_string();
+                lane.valve_count = pi.max_val.to_string();
+            }
+        }
+        PulseSignalKind::SharedBitmap => {
+            if let Some((addr, len)) = bitmap_first_addr_and_len(&dict.pulse_bitmap) {
+                lane.pulse_addr = addr;
+                lane.valve_count = len.to_string();
+            }
+        }
+        PulseSignalKind::MatrixBitmap => {}
+    }
+}
+
+fn parse_u16_range(raw: &str, label: &str, min: u16, max: u16) -> Result<u16> {
+    let v = raw
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| anyhow::anyhow!("{}无效: {}", label, raw))?;
+    if v < min || v > max {
+        bail!("{}超出范围 ({}..={}): {}", label, min, max, v);
+    }
+    Ok(v)
+}
+
+fn build_bitmap_from_addr(
+    label: &str,
+    addr_raw: &str,
+    count: u16,
+    dict_map: Option<&BTreeMap<u16, BitBinding>>,
+    table: &mut BmsPointTable,
+    tag: &str,
+) -> Result<BTreeMap<u16, BitBinding>> {
+    let trimmed = addr_raw.trim();
+    if trimmed.is_empty() {
+        bail!("{}起始地址不能为空（示例 40020:0）", label);
+    }
+    // 若与字典首个地址和长度一致，原位继承非连续位图映射
+    if let Some(dm) = dict_map {
+        if let Some((d_addr, d_len)) = bitmap_first_addr_and_len(dm) {
+            if d_addr == trimmed && d_len == count {
+                for b in dm.values() {
+                    table.effective_rows.push(ParsedRowInfo {
+                        desc: b.desc.clone(),
+                        tag: tag.to_string(),
+                        addr_str: format!("{}:{}", b.addr, b.bit),
+                        is_bitmap: true,
+                        note: String::new(),
+                    });
+                }
+                return Ok(dm.clone());
+            }
+        }
+    }
+    let (base_addr, base_bit) = parse_address_cell(trimmed)
+        .ok_or_else(|| anyhow::anyhow!("{}起始地址无效: {}（示例 40020:0）", label, addr_raw))?;
+    let base_bit = base_bit.unwrap_or(0);
+    let mut map = BTreeMap::new();
+    for i in 0..count {
+        let ch = i + 1;
+        let (addr, bit) = bitmap_at(base_addr, base_bit, i);
+        let desc = format!("{} {}", label, ch);
+        table.effective_rows.push(ParsedRowInfo {
+            desc: desc.clone(),
+            tag: tag.to_string(),
+            addr_str: format!("{}:{}", addr, bit),
+            is_bitmap: true,
+            note: String::new(),
+        });
+        map.insert(
+            ch,
+            BitBinding {
+                addr,
+                bit,
+                polarity_high: true,
+                desc,
+            },
+        );
+    }
+    Ok(map)
+}
+
+fn build_pulse_source(
+    lane_name: &str,
+    kind: PulseSignalKind,
+    addr_raw: &str,
+    n_ch: u16,
+    n_vl: u16,
+    dict: Option<&BmsPointTable>,
+    table: &mut BmsPointTable,
+) -> Result<PulseSource> {
+    let trimmed = addr_raw.trim();
+    if trimmed.is_empty() {
+        bail!("{} 脉冲阀地址不能为空", lane_name);
+    }
+    match kind {
+        PulseSignalKind::IntIndex => {
+            let (addr, bit) = parse_address_cell(trimmed)
+                .ok_or_else(|| anyhow::anyhow!("{} 脉冲阀 Int 地址无效: {}", lane_name, addr_raw))?;
+            if bit.is_some() {
+                bail!("{} 脉冲阀为 Int 类型，不应带位号: {}", lane_name, addr_raw);
+            }
+            table.effective_rows.push(ParsedRowInfo {
+                desc: format!("{} 脉冲阀号（1～{}）", lane_name, n_vl),
+                tag: "脉冲阀(Int)".into(),
+                addr_str: addr.to_string(),
+                is_bitmap: false,
+                note: String::new(),
+            });
+            Ok(PulseSource::SharedIndex(IndexBinding {
+                addr,
+                max_val: n_vl,
+                base: 1,
+            }))
+        }
+        PulseSignalKind::SharedBitmap => {
+            let map = build_bitmap_from_addr(
+                &format!("{} 脉冲阀", lane_name),
+                trimmed,
+                n_vl,
+                dict.map(|d| &d.pulse_bitmap),
+                table,
+                "脉冲阀(共用Bool)",
+            )?;
+            Ok(PulseSource::SharedBitmap(map))
+        }
+        PulseSignalKind::MatrixBitmap => {
+            let (base_addr, base_bit) = parse_address_cell(trimmed).ok_or_else(|| {
+                anyhow::anyhow!("{} 独立脉冲阀起始地址无效: {}", lane_name, addr_raw)
+            })?;
+            let base_bit = base_bit.unwrap_or(0);
+            let mut map = BTreeMap::new();
+            let mut idx: u16 = 0;
+            for c in 1..=n_ch {
+                for v in 1..=n_vl {
+                    let (addr, bit) = bitmap_at(base_addr, base_bit, idx);
+                    idx = idx.saturating_add(1);
+                    let desc = format!("{} {}#箱 脉冲阀{}", lane_name, c, v);
+                    table.effective_rows.push(ParsedRowInfo {
+                        desc: desc.clone(),
+                        tag: "脉冲阀(独立Bool)".into(),
+                        addr_str: format!("{}:{}", addr, bit),
+                        is_bitmap: true,
+                        note: String::new(),
+                    });
+                    map.insert(
+                        (c, v),
+                        BitBinding {
+                            addr,
+                            bit,
+                            polarity_high: true,
+                            desc,
+                        },
+                    );
+                }
+            }
+            Ok(PulseSource::MatrixBitmap(map))
+        }
+    }
+}
+
+fn polarity_as_str(p: PoppetPolarity) -> &'static str {
+    match p {
+        PoppetPolarity::EnergizeToClose => "energize_to_close",
+        PoppetPolarity::EnergizeToOpen => "energize_to_open",
+    }
+}
+
+fn polarity_from_str(s: &str) -> Option<PoppetPolarity> {
+    match s {
+        "energize_to_close" => Some(PoppetPolarity::EnergizeToClose),
+        "energize_to_open" => Some(PoppetPolarity::EnergizeToOpen),
+        _ => None,
+    }
+}
+
+fn esc_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn unesc_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn extract_str_field(obj: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\":", key);
+    let pos = obj.find(&needle)?;
+    let rest = obj[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut escaped = false;
+    for (i, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            return Some(unesc_json(&rest[..i]));
+        }
+    }
+    None
+}
+
+fn extract_bool_field(obj: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{}\":", key);
+    let pos = obj.find(&needle)?;
+    let rest = obj[pos + needle.len()..].trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn extract_array_block<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{}\":", key);
+    let pos = raw.find(&needle)?;
+    let rest = raw[pos + needle.len()..].trim_start();
+    let start = rest.find('[')? + 1;
+    let mut depth = 1usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, ch) in rest[start..].char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&rest[start..start + i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_objects(block: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut obj_start = None;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, ch) in block.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+            }
+            '}' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(s) = obj_start.take() {
+                            out.push(&block[s..=i]);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decoder::decode_frame;
+    use crate::excel::parse_bms_matrix;
+    use crate::model::{PoppetState, RegisterMap};
+
+    #[test]
+    fn test_single_offline_lane_builds_poppet_group_with_polarity() {
+        let mut prof = WizardProfile::default_single();
+        prof.lanes[0].mode = CleaningMode::Offline;
+        prof.lanes[0].chamber_count = "2".into();
+        prof.lanes[0].valve_count = "3".into();
+        prof.lanes[0].poppet_polarity = PoppetPolarity::EnergizeToOpen;
+        prof.lanes[0].poppet_on_addr = "40020:0".into();
+        prof.lanes[0].poppet_off_addr = "40024:0".into();
+        prof.lanes[0].pulse_kind = PulseSignalKind::SharedBitmap;
+        prof.lanes[0].pulse_addr = "40028:0".into();
+
+        let (tbl, timeout_ms) = prof.to_point_table(None).unwrap();
+        assert_eq!(timeout_ms, 3000);
+        assert_eq!(tbl.views[0].groups.len(), 1);
+        assert_eq!(tbl.views[0].groups[0].poppet_polarity, PoppetPolarity::EnergizeToOpen);
+
+        let mut regs = RegisterMap::new();
+        regs.insert(40020, 0b00); // 得电=0
+        regs.insert(40024, 0b01); // 失电=1 => 反向极性下 1#箱关闭离线
+        regs.insert(40028, 0b10); // 2#脉冲阀喷吹
+        let frame = decode_frame(&tbl, 0, &regs, &regs, 1);
+        assert_eq!(frame.groups[0].chambers[0].coil_state, PoppetState::Closed);
+        assert_eq!(frame.groups[0].active_ch_num, 1);
+        assert_eq!(frame.groups[0].active_pulse_val, 2);
+    }
+
+    #[test]
+    fn test_dual_online_lanes_build_two_independent_groups() {
+        let mut prof = WizardProfile::default_single();
+        prof.set_lane_count(2);
+        prof.set_all_lanes_mode(CleaningMode::Online);
+        prof.lanes[0].chamber_addr = "40009".into();
+        prof.lanes[0].pulse_addr = "40015".into();
+        prof.lanes[1].chamber_addr = "40011".into();
+        prof.lanes[1].pulse_addr = "40017".into();
+
+        let (tbl, _) = prof.to_point_table(None).unwrap();
+        assert_eq!(tbl.views[0].groups.len(), 2);
+
+        let mut regs = RegisterMap::new();
+        regs.insert(40009, 3);
+        regs.insert(40015, 5);
+        regs.insert(40011, 7);
+        regs.insert(40017, 2);
+        let frame = decode_frame(&tbl, 0, &regs, &regs, 1);
+        assert!(!frame.groups[0].is_offline);
+        assert!(!frame.groups[1].is_offline);
+        assert_eq!(frame.groups[0].active_ch_num, 3);
+        assert_eq!(frame.groups[0].active_pulse_val, 5);
+        assert_eq!(frame.groups[1].active_ch_num, 7);
+        assert_eq!(frame.groups[1].active_pulse_val, 2);
+    }
+
+    #[test]
+    fn test_multi_lane_mixed_offline_and_online() {
+        let mut prof = WizardProfile::default_single();
+        prof.set_lane_count(2);
+        prof.uniform_mode = false;
+        prof.lanes[0].mode = CleaningMode::Offline;
+        prof.lanes[0].chamber_count = "2".into();
+        prof.lanes[0].valve_count = "2".into();
+        prof.lanes[0].poppet_action_kind = PoppetActionKind::SingleBit;
+        prof.lanes[0].poppet_on_addr = "40020:0".into();
+        prof.lanes[0].pulse_kind = PulseSignalKind::SharedBitmap;
+        prof.lanes[0].pulse_addr = "40028:0".into();
+
+        prof.lanes[1].mode = CleaningMode::Online;
+        prof.lanes[1].chamber_count = "4".into();
+        prof.lanes[1].valve_count = "4".into();
+        prof.lanes[1].chamber_kind = ChamberSignalKind::IntIndex;
+        prof.lanes[1].chamber_addr = "40011".into();
+        prof.lanes[1].pulse_kind = PulseSignalKind::IntIndex;
+        prof.lanes[1].pulse_addr = "40017".into();
+
+        let (tbl, _) = prof.to_point_table(None).unwrap();
+        let regs = RegisterMap::new();
+        let frame = decode_frame(&tbl, 0, &regs, &regs, 1);
+        assert!(frame.groups[0].is_offline);
+        assert!(!frame.groups[1].is_offline);
+    }
+
+    #[test]
+    fn test_prefill_from_dictionary_fills_addresses_without_forcing_mode() {
+        let rows = vec![
+            vec!["粉尘".into(), "Int".into(), "40001".into(), "".into()],
+            vec!["箱体号A（1～24）".into(), "Int".into(), "40009".into(), "".into()],
+            vec!["脉冲阀A号（1～13）".into(), "Int".into(), "40015".into(), "".into()],
+            vec!["提升阀1得电信号".into(), "Bool".into(), "40020:0".into(), "".into()],
+            vec!["提升阀2得电信号".into(), "Bool".into(), "40020:1".into(), "".into()],
+        ];
+        let dict = parse_bms_matrix(&rows, "common.xlsx".into()).unwrap();
+
+        // 即使字典含提升阀，用户选在线模式时预填绝不篡改模式，只填在线地址
+        let mut prof = WizardProfile::default_single();
+        prof.set_all_lanes_mode(CleaningMode::Online);
+        prof.prefill_from_dictionary(&dict);
+        assert_eq!(prof.lanes[0].mode, CleaningMode::Online);
+        assert_eq!(prof.lanes[0].chamber_addr, "40009");
+        assert_eq!(prof.lanes[0].pulse_addr, "40015");
+        assert_eq!(prof.analogs[0].addr, "40001");
+    }
+
+    #[test]
+    fn test_online_no_chamber_requires_matrix_pulse() {
+        let mut prof = WizardProfile::default_single();
+        prof.lanes[0].mode = CleaningMode::Online;
+        prof.lanes[0].chamber_kind = ChamberSignalKind::None;
+        prof.lanes[0].pulse_kind = PulseSignalKind::SharedBitmap;
+        prof.lanes[0].pulse_addr = "40028:0".into();
+        assert!(prof.to_point_table(None).is_err());
+
+        prof.lanes[0].pulse_kind = PulseSignalKind::MatrixBitmap;
+        prof.lanes[0].chamber_count = "2".into();
+        prof.lanes[0].valve_count = "2".into();
+        let (tbl, _) = prof.to_point_table(None).unwrap();
+        assert_eq!(tbl.views[0].groups.len(), 1);
+    }
+
+    #[test]
+    fn test_wizard_profile_json_roundtrip() {
+        let mut prof = WizardProfile::default_single();
+        prof.set_lane_count(2);
+        prof.uniform_mode = false;
+        prof.lanes[0].poppet_polarity = PoppetPolarity::EnergizeToOpen;
+        prof.lanes[0].poppet_on_addr = "40020:0".into();
+        prof.lanes[0].pulse_addr = "40028:0".into();
+        prof.lanes[1].mode = CleaningMode::Online;
+        prof.lanes[1].chamber_addr = "40011".into();
+        prof.lanes[1].pulse_addr = "40017".into();
+        prof.analogs[0].addr = "40001".into();
+
+        let json = prof.to_json();
+        let parsed = WizardProfile::from_json(&json).unwrap();
+        assert_eq!(prof, parsed);
+    }
+}

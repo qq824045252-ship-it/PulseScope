@@ -80,12 +80,13 @@ pub enum PulseSource {
     None,
 }
 
-/// 单个清灰分组定义（由点表动态生成，不硬编码）
+/// 单个清灰分组定义（由点表或配置引导生成，每路独立）
 #[derive(Debug, Clone)]
 pub struct GroupSpec {
     pub name: String,
     pub chamber_count: u16,
     pub valve_count: u16,
+    pub poppet_polarity: PoppetPolarity,
     pub chamber_source: ChamberSource,
     pub pulse_source: PulseSource,
 }

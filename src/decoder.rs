@@ -99,9 +99,14 @@ pub fn decode_frame(
     let mut groups = Vec::new();
     if let Some(view) = table.views.get(view_idx).or_else(|| table.views.first()) {
         for spec in &view.groups {
+            let polarity = if spec.poppet_polarity != PoppetPolarity::EnergizeToClose {
+                spec.poppet_polarity
+            } else {
+                table.poppet_polarity
+            };
             groups.push(decode_group(
                 spec,
-                table.poppet_polarity,
+                polarity,
                 regs,
                 &mut mark_reg,
                 &mut anomalies,
