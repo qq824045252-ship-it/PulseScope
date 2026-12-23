@@ -739,26 +739,16 @@ pub fn render_waveform(
     let all_analogs_folded =
         !analog_keys.is_empty() && analog_keys.iter().all(|k| folded_tracks.contains(k));
 
-    let inspect_summary = hover_sample
-        .and_then(|idx| visible_frames.get(idx))
-        .map(format_frame_inspect)
-        .unwrap_or_else(|| {
-            if visible_frames.is_empty() {
-                if table.is_empty() {
-                    "未导入点表 · 连接后可导入 Excel 或手动配置公共点位".to_string()
-                } else {
-                    "未采集波形 · 连接 PLC 后实时滚动".to_string()
-                }
-            } else {
-                format!(
-                    "已采样 {} / {} 拍 · 显示 {}/{} 轨 · 悬停可精查对齐",
-                    visible_frames.len(),
-                    window_slots,
-                    visible_tracks.len(),
-                    all_tracks.len()
-                )
-            }
-        });
+    // 空态提示（仅在没有可绘制帧时使用，不再在波形标题栏重复展示顶部已有的实时数值）
+    let empty_hint = if visible_frames.is_empty() {
+        if table.is_empty() {
+            "未导入点表 · 连接后可导入 Excel 或手动配置公共点位".to_string()
+        } else {
+            "未采集波形 · 连接 PLC 后实时滚动".to_string()
+        }
+    } else {
+        String::new()
+    };
 
     let (_, cached_plot_w, cached_plot_h) = plot_rect.get();
     // 左侧轨道标签行高与右侧画布轨道高度使用同一套 `track_heights` 计算，
@@ -789,13 +779,13 @@ pub fn render_waveform(
         px((140.0 + track_count * 22.0).clamp(380.0, 600.0))
     };
 
-    let inspect_for_empty = inspect_summary.clone();
+    let empty_hint_for_body = empty_hint.clone();
     let mut controls = div()
         .flex()
         .flex_row()
+        .flex_shrink_0()
         .items_center()
-        .gap_1p5()
-        .child(div().text_xs().text_color(rgb(0x38bdf8)).child(inspect_summary));
+        .gap_1p5();
 
     // 关闭 / 启动模拟量：与诊断抽屉「点表」中勾选 / 取消模拟量信号效果一致
     let any_analog_enabled = table
@@ -961,6 +951,7 @@ pub fn render_waveform(
                     div()
                         .text_xs()
                         .font_semibold()
+                        .truncate()
                         .child("同步多轨时序波形 (全宽时间轴)"),
                 )
                 .child(controls),
@@ -968,7 +959,11 @@ pub fn render_waveform(
 
     if show_empty_body {
         return panel
-            .child(render_waveform_empty_body(table, inspect_for_empty, cx))
+            .child(render_waveform_empty_body(
+                table,
+                empty_hint_for_body,
+                cx,
+            ))
             .into_any_element();
     }
 
@@ -1301,58 +1296,6 @@ fn render_waveform_empty_body(
         .px_4()
         .py_3()
         .child(body_col)
-}
-
-fn format_frame_inspect(f: &DecodedFrame) -> String {
-    let analog_part = f
-        .analogs
-        .iter()
-        .take(3)
-        .map(|a| format!("{}:{}", a.name, a.val))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let g_part = f
-        .groups
-        .iter()
-        .map(|g| {
-            let s = g.name.split('·').next().unwrap_or(&g.name).trim();
-            let has_valves = g
-                .chambers
-                .first()
-                .map(|c| !c.valves.is_empty())
-                .unwrap_or(false);
-            let pulse = if has_valves {
-                if !g.active_pulse_vals.is_empty() {
-                    format!(
-                        "/V{}",
-                        g.active_pulse_vals
-                            .iter()
-                            .map(|v| v.to_string())
-                            .collect::<Vec<_>>()
-                            .join("+")
-                    )
-                } else {
-                    format!("/V{}", g.active_pulse_val)
-                }
-            } else {
-                String::new()
-            };
-            if g.is_offline {
-                let mut tags = Vec::new();
-                if g.has_coil_on || g.has_coil_off {
-                    tags.push(format!("得{}#", g.coil_on_ch));
-                }
-                if g.has_limit_open || g.has_limit_close {
-                    tags.push(format!("关{}#", g.limit_close_ch));
-                }
-                format!("{}:{}{}", s, tags.join("/"), pulse)
-            } else {
-                format!("{}:{}#{}", s, g.active_ch_num, pulse)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" | ");
-    format!("#{} {} | {} | {}", f.tick, f.timestamp, analog_part, g_part)
 }
 
 fn paint_tracks(
