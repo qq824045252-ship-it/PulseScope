@@ -5,7 +5,6 @@ edition = "2024"
 description = "Baghouse dust collector Modbus Holding Register visual commissioning workbench (Rust + GPUI Kit / gpui-fast)"
 license = "MIT"
 repository = "https://github.com/qq824045252-ship-it/PulseScope"
-readme = "README.md"
 
 [dependencies]
 # GPUI Kit v1 with GPUI Fast backend enabled
