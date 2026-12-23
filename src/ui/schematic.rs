@@ -287,8 +287,8 @@ fn render_timing_strip(timing: &TimingStats, is_preview: bool) -> impl IntoEleme
 const ICON_ONBOARD_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></svg>"##;
 
 
-/// 尚未应用任何点表（未导入 Excel、也未手动应用公共配置）时的引导页：
-/// 第一步先连接设备，连接成功后再选择手动配置公共点位或导入 Excel 点表。
+/// 尚未应用任何点表（未导入 Excel、也未完成配置引导）时的引导页：
+/// 第一步先连接设备，连接成功后再导入通用点表或在配置引导中编辑并另存为 .xlsx/.json。
 pub fn render_empty_schematic(
     status_line: &str,
     connected: bool,
@@ -296,15 +296,15 @@ pub fn render_empty_schematic(
 ) -> impl IntoElement {
     let (title, badge, desc) = if connected {
         (
-            "第二步：选择配置方式",
+            "第二步：导入通用点表或启动配置引导",
             "已连接设备",
-            "设备已连接。现在可以在右侧「点表 → 公共配置」里直接填写公共点位生成点表，也可以导入项目 Excel 点位表；两者共用同一套配置项。",
+            "设备已连接。可先导入通用 Excel 点表，再在「配置引导」中按现场修改并另存为专属 .xlsx 点表或 .json 方案；也可直接手动启动配置引导。",
         )
     } else {
         (
             "第一步：连接设备",
-            "连接后可选择手动配置或导入配置",
-            "不需要先导入点表也能连接。连接后在右侧「点表 → 公共配置」填写公共点位，或导入任意项目 Excel 点位表。",
+            "连接后可导入通用点表或手动引导配置",
+            "不需要先导入点表也能连接。连接后可导入通用 Excel 点表并编辑另存为，或直接通过「配置引导」逐路核对实时寄存器。",
         )
     };
 
@@ -328,21 +328,7 @@ pub fn render_empty_schematic(
                 .on_click(cx.listener(|this, _, _, cx| this.open_wizard(cx))),
         )
         .child(
-            dark_btn("empty-config", "手动配置公共点位", BtnStyle::Normal)
-                .px_4()
-                .py_1p5()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_drawer = true;
-                    this.right_tab = crate::ui::RightTab::PointTable;
-                    this.pt_common_mode = true;
-                    this.show_conn_modal = false;
-                    this.editing_field = None;
-                    this.config_error = None;
-                    cx.notify();
-                })),
-        )
-        .child(
-            dark_btn("empty-import", "导入 Excel 点表 (.xlsx)", BtnStyle::Normal)
+            dark_btn("empty-import", "导入通用点表 (.xlsx)", BtnStyle::Normal)
                 .px_4()
                 .py_1p5()
                 .on_click(cx.listener(|this, _, _, cx| this.import_excel(cx))),
@@ -398,7 +384,6 @@ fn open_point_table_drawer(
     cx.listener(|this, _, _, cx| {
         this.show_drawer = true;
         this.right_tab = crate::ui::RightTab::PointTable;
-        this.pt_common_mode = false;
         this.editing_field = None;
         cx.notify();
     })
@@ -436,7 +421,7 @@ fn render_point_table_guide(
     };
     let desc = if !has_groups {
         format!(
-            "当前点表「{}」解析出 {} 个有效点位、模拟量 {} 个{}，但未识别到箱体 / 脉冲阀分组。可在「诊断抽屉 → 点表 → 公共配置」中补充配置。",
+            "当前点表「{}」解析出 {} 个有效点位、模拟量 {} 个{}，但未识别到箱体 / 脉冲阀分组。可点击「启动配置引导」在当前点表基础上补充编辑并另存为 .xlsx。",
             table.source_name,
             table.effective_rows.len(),
             table.analogs.len(),

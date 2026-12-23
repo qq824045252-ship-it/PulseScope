@@ -1275,7 +1275,6 @@ fn render_waveform_empty_body(
                 |this, _, _, cx| {
                     this.show_drawer = true;
                     this.right_tab = crate::ui::RightTab::PointTable;
-                    this.pt_common_mode = false;
                     this.editing_field = None;
                     cx.notify();
                 },

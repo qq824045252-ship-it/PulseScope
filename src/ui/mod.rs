@@ -20,7 +20,6 @@ use crate::model::{
     BmsPointTable, ConnState, DecodedFrame, LogFilter, SerialDataBits, SerialParity, SerialStopBits,
     SourceConfig,
 };
-use crate::point_config::CommonConfig;
 use crate::poller::{PollerCmd, PollerEvent, list_serial_ports, spawn_poller};
 use crate::wizard::WizardProfile;
 
@@ -45,10 +44,6 @@ pub enum EditField {
     SlaveId,
     PollMs,
     TimeoutMs,
-    /// 公共配置项第 N 项的地址文本
-    CfgAddr(usize),
-    /// 公共配置项第 N 项的数量/范围文本
-    CfgSpan(usize),
     /// 波形时间轴窗口拍数（可直接输入任意正整数，不限制预设）
     WaveWindow,
     /// 配置引导：第 N 路名称 / 规模 / 寄存器地址
@@ -62,6 +57,7 @@ pub enum EditField {
     WizMismatchMs(usize),
     WizChamberAddr(usize),
     WizPulseAddr(usize),
+    WizAnalogName(usize),
     WizAnalogAddr(usize),
 }
 
@@ -187,11 +183,6 @@ pub struct PulseScopeApp {
     pub probe_frame: Option<DecodedFrame>,
     /// 最近一次下发给 poller 的向导临时探测地址集（用于去重，避免每帧重复发送）
     pub last_probe_addrs: Vec<u16>,
-    // 点表页内切换：false = Excel 点位，true = 公共配置（不弹窗，均在诊断抽屉内）
-    pub pt_common_mode: bool,
-    // 导入配置与手动配置共用的公共配置项
-    pub manual_config: CommonConfig,
-    pub config_error: Option<String>,
     // 面向 AI 的本地结构化状态桥接 (http://127.0.0.1:18088/snapshot)
     pub ai_bridge: AiBridge,
     // 连接配置草稿
@@ -222,16 +213,7 @@ pub fn parse_wave_window_input(raw: &str) -> Option<usize> {
 
 impl PulseScopeApp {
     /// 仅刷新界面内状态（不发送 PollerCmd），供视图与单元测试共用。
-    pub fn apply_table_local(
-        &mut self,
-        next_table: BmsPointTable,
-        status_line: String,
-        sync_manual_config: bool,
-    ) {
-        if sync_manual_config {
-            self.manual_config = CommonConfig::from_table(&next_table);
-        }
-        self.config_error = None;
+    pub fn apply_table_local(&mut self, next_table: BmsPointTable, status_line: String) {
         self.status_line = status_line;
         self.table = next_table;
         self.view_idx = 0;
@@ -336,9 +318,6 @@ impl PulseScopeApp {
             point_dict: None,
             probe_frame: None,
             last_probe_addrs: Vec::new(),
-            pt_common_mode: false,
-            manual_config: CommonConfig::defaults(),
-            config_error: None,
             ai_bridge,
             proto: ConnProtocol::Tcp,
             tcp_host: "127.0.0.1".into(),
@@ -442,7 +421,6 @@ impl PulseScopeApp {
         {
             return;
         }
-        let is_cfg_field = matches!(field, EditField::CfgAddr(_) | EditField::CfgSpan(_));
         match ev.keystroke.key.as_str() {
             "enter" => {
                 if field == EditField::WaveWindow {
@@ -466,14 +444,7 @@ impl PulseScopeApp {
                     cx.notify();
                     return;
                 }
-                let in_drawer_cfg = self.show_drawer
-                    && self.right_tab == RightTab::PointTable
-                    && self.pt_common_mode;
-                let next = if in_drawer_cfg && !self.show_conn_modal {
-                    self.next_config_field(field)
-                } else {
-                    self.next_field(field)
-                };
+                let next = self.next_field(field);
                 self.editing_field = Some(next);
                 cx.notify();
                 return;
@@ -496,9 +467,9 @@ impl PulseScopeApp {
             _ => {}
         }
         if let Some(ch_str) = ev.keystroke.key_char.as_deref() {
-            let is_lane_name = matches!(field, EditField::WizLaneName(_));
+            let is_text_name = matches!(field, EditField::WizLaneName(_) | EditField::WizAnalogName(_));
             for c in ch_str.chars() {
-                if c.is_control() || (!is_lane_name && !c.is_ascii()) {
+                if c.is_control() || (!is_text_name && !c.is_ascii()) {
                     continue;
                 }
                 let allowed = match field {
@@ -506,14 +477,6 @@ impl PulseScopeApp {
                     EditField::RtuPort => {
                         c.is_ascii_alphanumeric() || c == '/' || c == '\\' || c == '-' || c == '_' || c == '.'
                     }
-                    EditField::CfgAddr(_) => {
-                        if is_cfg_field {
-                            c.is_ascii_digit() || c == ':' || c == '.'
-                        } else {
-                            false
-                        }
-                    }
-                    EditField::CfgSpan(_) => c.is_ascii_digit(),
                     EditField::WaveWindow => c.is_ascii_digit(),
                     EditField::TcpPort
                     | EditField::SlaveId
@@ -529,7 +492,7 @@ impl PulseScopeApp {
                     | EditField::WizChamberAddr(_)
                     | EditField::WizPulseAddr(_)
                     | EditField::WizAnalogAddr(_) => c.is_ascii_digit() || c == ':' || c == '.',
-                    EditField::WizLaneName(_) => !c.is_control(),
+                    EditField::WizLaneName(_) | EditField::WizAnalogName(_) => !c.is_control(),
                 };
                 if allowed {
                     let max_len = if field == EditField::WaveWindow { 9 } else { 48 };
@@ -543,7 +506,6 @@ impl PulseScopeApp {
             if field == EditField::WaveWindow {
                 self.apply_wave_window_input();
             } else {
-                self.config_error = None;
                 self.wizard_error = None;
                 if self.show_wizard_modal {
                     self.sync_wizard_probe(cx);
@@ -611,6 +573,7 @@ impl PulseScopeApp {
             }
             _ => {
                 for i in 0..self.wizard_profile.analogs.len() {
+                    order.push(EditField::WizAnalogName(i));
                     order.push(EditField::WizAnalogAddr(i));
                 }
             }
@@ -624,18 +587,6 @@ impl PulseScopeApp {
         }
     }
 
-    fn next_config_field(&self, cur: EditField) -> EditField {
-        let n = self.manual_config.entries.len();
-        if n == 0 {
-            return cur;
-        }
-        match cur {
-            EditField::CfgAddr(i) => EditField::CfgSpan(i),
-            EditField::CfgSpan(i) => EditField::CfgAddr((i + 1).min(n - 1)),
-            _ => EditField::CfgAddr(0),
-        }
-    }
-
     fn field_mut(&mut self, field: EditField) -> Option<&mut String> {
         match field {
             EditField::TcpHost => Some(&mut self.tcp_host),
@@ -644,8 +595,6 @@ impl PulseScopeApp {
             EditField::SlaveId => Some(&mut self.slave_id_str),
             EditField::PollMs => Some(&mut self.poll_ms_str),
             EditField::TimeoutMs => Some(&mut self.timeout_ms_str),
-            EditField::CfgAddr(i) => self.manual_config.entries.get_mut(i).map(|e| &mut e.addr),
-            EditField::CfgSpan(i) => self.manual_config.entries.get_mut(i).map(|e| &mut e.span),
             EditField::WaveWindow => Some(&mut self.wave_window_input),
             EditField::WizLaneName(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.name),
             EditField::WizChamberCount(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.chamber_count),
@@ -657,6 +606,7 @@ impl PulseScopeApp {
             EditField::WizMismatchMs(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.mismatch_timeout_ms),
             EditField::WizChamberAddr(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.chamber_addr),
             EditField::WizPulseAddr(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.pulse_addr),
+            EditField::WizAnalogName(i) => self.wizard_profile.analogs.get_mut(i).map(|a| &mut a.name),
             EditField::WizAnalogAddr(i) => self.wizard_profile.analogs.get_mut(i).map(|a| &mut a.addr),
         }
     }
@@ -669,8 +619,6 @@ impl PulseScopeApp {
             EditField::SlaveId => Some(&self.slave_id_str),
             EditField::PollMs => Some(&self.poll_ms_str),
             EditField::TimeoutMs => Some(&self.timeout_ms_str),
-            EditField::CfgAddr(i) => self.manual_config.entries.get(i).map(|e| e.addr.as_str()),
-            EditField::CfgSpan(i) => self.manual_config.entries.get(i).map(|e| e.span.as_str()),
             EditField::WaveWindow => Some(&self.wave_window_input),
             EditField::WizLaneName(i) => self.wizard_profile.lanes.get(i).map(|l| l.name.as_str()),
             EditField::WizChamberCount(i) => self.wizard_profile.lanes.get(i).map(|l| l.chamber_count.as_str()),
@@ -682,6 +630,7 @@ impl PulseScopeApp {
             EditField::WizMismatchMs(i) => self.wizard_profile.lanes.get(i).map(|l| l.mismatch_timeout_ms.as_str()),
             EditField::WizChamberAddr(i) => self.wizard_profile.lanes.get(i).map(|l| l.chamber_addr.as_str()),
             EditField::WizPulseAddr(i) => self.wizard_profile.lanes.get(i).map(|l| l.pulse_addr.as_str()),
+            EditField::WizAnalogName(i) => self.wizard_profile.analogs.get(i).map(|a| a.name.as_str()),
             EditField::WizAnalogAddr(i) => self.wizard_profile.analogs.get(i).map(|a| a.addr.as_str()),
         }
     }
@@ -695,66 +644,32 @@ impl PulseScopeApp {
         // 现场不用的分组由用户到诊断抽屉「点表」中关闭。
         next_table.reset_selection(true);
         let status = format!(
-            "已加载 {} ({} 点 · {} 个分组已全部启用，可在诊断抽屉「点表」中关闭不用的分组，或切到「公共配置」编辑)",
+            "已加载 {} ({} 点 · {} 个分组已全部启用，可在诊断抽屉「点表」中点击「编辑配置」修改并另存为 .xlsx/.json)",
             next_table.source_name,
             next_table.effective_rows.len(),
             next_table.views.first().map(|v| v.groups.len()).unwrap_or(0)
         );
         let wire = next_table.clone();
-        self.apply_table_local(next_table, status, true);
+        self.apply_table_local(next_table, status);
         self.ai_bridge
             .update(&self.source, self.conn_state, &self.table, &self.history);
         let _ = self.cmd_tx.send(PollerCmd::SetTable(wire));
         cx.notify();
     }
 
-    /// 用同一套公共配置项生成点表并应用（手动配置路径，与 Excel 导入共用）。
-    pub fn apply_manual_config(&mut self, cx: &mut Context<Self>) {
-        self.editing_field = None;
-        match self.manual_config.to_table() {
-            Ok(table) => {
-                let status = format!(
-                    "已应用手动公共配置 ({} 点 · {} 个分组)",
-                    table.effective_rows.len(),
-                    table.group_options.len()
-                );
-                let wire = table.clone();
-                self.apply_table_local(table, status, true);
-                self.ai_bridge
-                    .update(&self.source, self.conn_state, &self.table, &self.history);
-                let _ = self.cmd_tx.send(PollerCmd::SetTable(wire));
-                cx.notify();
-            }
-            Err(err) => {
-                self.config_error = Some(err.to_string());
-                cx.notify();
-            }
-        }
-    }
-
-    pub fn reset_manual_config(&mut self, cx: &mut Context<Self>) {
-        self.manual_config = CommonConfig::defaults();
-        self.config_error = None;
-        cx.notify();
-    }
-
-    /// 从当前点表重新读取公共配置项（导入 Excel 后可直接在此修改）。
-    pub fn reload_manual_config_from_table(&mut self, cx: &mut Context<Self>) {
-        if !self.table.is_empty() {
-            self.manual_config = CommonConfig::from_table(&self.table);
-        }
-        self.config_error = None;
-        self.editing_field = None;
-        cx.notify();
-    }
-
     pub fn open_wizard(&mut self, cx: &mut Context<Self>) {
-        // 若已有生效点表，先从当前点表反向回填，方便修改已有配置；
+        self.open_wizard_at_step(0, cx);
+    }
+
+    /// 打开配置引导并定位到指定步骤（如从抽屉「编辑配置」直达第 2 步修改地址）。
+    pub fn open_wizard_at_step(&mut self, step: usize, cx: &mut Context<Self>) {
+        // 若已有生效点表，先从当前点表反向回填，方便在导入的通用表基础上直接编辑修改；
         // 否则保留当前草稿（默认单路骨架）。
         if let Some(profile) = WizardProfile::from_point_table(&self.table) {
             self.wizard_profile = profile;
             self.wizard_lane_idx = 0;
         }
+        self.wizard_step = step.min(2);
         self.show_wizard_modal = true;
         self.show_conn_modal = false;
         self.editing_field = None;
@@ -832,6 +747,7 @@ impl PulseScopeApp {
                     self.point_dict = Some(dict);
                     self.wizard_error = None;
                     self.status_line = format!("已载入点表字典「{}」并预填候选地址", name);
+                    self.sync_wizard_probe(cx);
                 }
                 Err(err) => {
                     self.wizard_error = Some(format!("点表字典读取失败: {}", err));
@@ -858,7 +774,7 @@ impl PulseScopeApp {
                     timeout_ms
                 );
                 let wire = next_table.clone();
-                self.apply_table_local(next_table, status, true);
+                self.apply_table_local(next_table, status);
                 self.show_wizard_modal = false;
                 self.wizard_error = None;
                 self.probe_frame = None;
@@ -885,10 +801,44 @@ impl PulseScopeApp {
             match std::fs::write(&path, json) {
                 Ok(()) => {
                     self.wizard_error = None;
-                    self.status_line = format!("已保存引导配置方案: {}", path.display());
+                    self.status_line = format!("已另存为配置方案: {}", path.display());
                 }
                 Err(err) => {
-                    self.wizard_error = Some(format!("保存方案失败: {}", err));
+                    self.wizard_error = Some(format!("另存为方案失败: {}", err));
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    /// 将当前向导中的编辑结果校验并另存为标准 BMS Excel 点位表（.xlsx），
+    /// 便于在通用点表基础上修改后沉淀为本厂区专属点表。
+    pub fn save_wizard_xlsx(&mut self, cx: &mut Context<Self>) {
+        self.editing_field = None;
+        let dict_ref = self
+            .point_dict
+            .as_ref()
+            .or_else(|| (!self.table.is_empty()).then_some(&self.table));
+        let next_table = match self.wizard_profile.to_point_table(dict_ref) {
+            Ok((t, _)) => t,
+            Err(err) => {
+                self.wizard_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name("BMS_通讯地址表.xlsx")
+            .add_filter("Excel 工作簿", &["xlsx"])
+            .save_file()
+        {
+            match export_bms_template_xlsx(&next_table, &path) {
+                Ok(()) => {
+                    self.wizard_error = None;
+                    self.status_line = format!("已另存为 Excel 点表: {}", path.display());
+                }
+                Err(err) => {
+                    self.wizard_error = Some(format!("另存为 Excel 失败: {}", err));
                 }
             }
             cx.notify();
@@ -910,6 +860,7 @@ impl PulseScopeApp {
                     self.editing_field = None;
                     self.wizard_error = None;
                     self.status_line = format!("已载入引导配置方案: {}", path.display());
+                    self.sync_wizard_probe(cx);
                 }
                 Err(err) => {
                     self.wizard_error = Some(format!("载入方案失败: {}", err));
@@ -941,8 +892,8 @@ impl PulseScopeApp {
             .save_file()
         {
             match export_bms_template_xlsx(&self.table, &path) {
-                Ok(()) => self.status_line = format!("已导出模板: {}", path.display()),
-                Err(err) => self.status_line = format!("导出失败: {}", err),
+                Ok(()) => self.status_line = format!("已另存为点表: {}", path.display()),
+                Err(err) => self.status_line = format!("另存为失败: {}", err),
             }
             cx.notify();
         }
@@ -967,7 +918,7 @@ impl PulseScopeApp {
     pub fn connect_now(&mut self, cx: &mut Context<Self>) {
         self.editing_field = None;
         // 先连接设备：不再要求先导入点表。此时连接按无点表状态建立，
-        // 连接成功后再随时导入 Excel 配置或应用手动公共配置即可。
+        // 连接成功后再随时导入通用点表或在配置引导中编辑应用即可。
         self.show_conn_modal = false;
         let slave_id = self.slave_id_str.trim().parse::<u8>().unwrap_or(1).max(1);
         let poll_ms = self.poll_ms_str.trim().parse::<u64>().unwrap_or(200).max(50);
@@ -1759,10 +1710,6 @@ impl Render for PulseScopeApp {
                         self.allow_live_write,
                         self.log_filter,
                         &self.log_scroll_handle,
-                        self.pt_common_mode,
-                        &self.manual_config,
-                        self.config_error.as_deref(),
-                        self.editing_field,
                         cx,
                     )),
             );

@@ -3,13 +3,11 @@ use gpui_kit::*;
 
 use crate::history::HistoryRing;
 use crate::model::{BmsPointTable, DecodedFrame, EventKind, LogFilter};
-use crate::point_config::CommonConfig;
 use crate::ui::{
-    BtnStyle, EditField, ICON_EXPORT_SVG, ICON_IMPORT_SVG, PulseScopeApp, RightTab, dark_btn,
-    icon_btn,
+    BtnStyle, ICON_EXPORT_SVG, ICON_IMPORT_SVG, PulseScopeApp, RightTab, dark_btn, icon_btn,
 };
 
-/// 右侧浮动诊断抽屉：原始寄存器 | 变化流水（正序自动滚底） | 点表（Excel 点位 / 公共配置内切换）
+/// 右侧浮动诊断抽屉：原始寄存器 | 变化流水（正序自动滚底） | 点表（导入 / 编辑配置 / 另存为）
 pub fn render_right_drawer(
     frame: Option<&DecodedFrame>,
     table: &BmsPointTable,
@@ -18,10 +16,6 @@ pub fn render_right_drawer(
     allow_live_write: bool,
     log_filter: LogFilter,
     log_scroll_handle: &ScrollHandle,
-    pt_common_mode: bool,
-    manual_config: &CommonConfig,
-    config_error: Option<&str>,
-    editing_field: Option<EditField>,
     cx: &mut Context<PulseScopeApp>,
 ) -> impl IntoElement {
     let tab_header = div()
@@ -135,30 +129,41 @@ pub fn render_right_drawer(
                             )),
                         )
                         .into_any_element(),
-                    RightTab::PointTable => div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            icon_btn(
-                                "pt-exp-top",
-                                ICON_EXPORT_SVG,
-                                "导出标准模板 (.xlsx)",
-                                BtnStyle::Normal,
+                    RightTab::PointTable => {
+                        let has_table = !table.is_empty();
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                dark_btn("pt-edit-wiz", "编辑配置", BtnStyle::Normal).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        let step = if has_table { 1 } else { 0 };
+                                        this.open_wizard_at_step(step, cx);
+                                    }),
+                                ),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.export_excel(cx))),
-                        )
-                        .child(
-                            icon_btn(
-                                "pt-imp-top",
-                                ICON_IMPORT_SVG,
-                                "导入 Excel 点表 (.xlsx)",
-                                BtnStyle::Primary,
+                            .child(
+                                icon_btn(
+                                    "pt-exp-top",
+                                    ICON_EXPORT_SVG,
+                                    "另存为点表 (.xlsx)",
+                                    BtnStyle::Normal,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.export_excel(cx))),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.import_excel(cx))),
-                        )
-                        .into_any_element(),
+                            .child(
+                                icon_btn(
+                                    "pt-imp-top",
+                                    ICON_IMPORT_SVG,
+                                    "导入通用点表 (.xlsx)",
+                                    BtnStyle::Primary,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.import_excel(cx))),
+                            )
+                            .into_any_element()
+                    }
                 }),
         );
 
@@ -284,7 +289,7 @@ pub fn render_right_drawer(
                         .bg(rgb(0x0b0f17))
                         .text_xs()
                         .text_color(rgb(0x64748b))
-                        .child("导入点表后，这里显示当前视图关联的 Holding Register 原始值与 16-bit 展开。未导入时可在右侧「点表 → 公共配置」中手动填写公共点位。"),
+                        .child("导入点表或完成「配置引导」后，这里显示当前视图关联的 Holding Register 原始值与 16-bit 展开。"),
                 );
             }
             reg_list.into_any_element()
@@ -351,183 +356,7 @@ pub fn render_right_drawer(
                     .join(" , ")
             };
 
-            // 顶部：Excel 点位 / 公共配置 切换 + 同一位置的导出/导入图标
-            let mode_bar = div()
-                .flex()
-                .flex_row()
-                .flex_shrink_0()
-                .items_center()
-                .justify_between()
-                .gap_1p5()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            dark_btn(
-                                "pt-mode-excel",
-                                "Excel 点位",
-                                if !pt_common_mode { BtnStyle::Primary } else { BtnStyle::Normal },
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pt_common_mode = false;
-                                this.editing_field = None;
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            dark_btn(
-                                "pt-mode-common",
-                                "公共配置",
-                                if pt_common_mode { BtnStyle::Primary } else { BtnStyle::Normal },
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pt_common_mode = true;
-                                this.editing_field = None;
-                                this.config_error = None;
-                                cx.notify();
-                            })),
-                        ),
-                );
-
-            if pt_common_mode {
-                // 抽屉内嵌公共配置表单（不弹窗）：与 Excel 导入共用同一套配置项
-                let mut rows = div()
-                    .id("pt-cfg-rows")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .gap_1()
-                    .overflow_y_scroll();
-
-                let mut last_cat = "";
-                for (i, entry) in manual_config.entries.iter().enumerate() {
-                    if entry.category != last_cat {
-                        last_cat = entry.category;
-                        rows = rows.child(
-                            div()
-                                .flex_shrink_0()
-                                .pt_1p5()
-                                .pb_0p5()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(rgb(0x38bdf8))
-                                .child(format!("── {} ──", entry.category)),
-                        );
-                    }
-
-                    let id_addr = ("drawer-cfg-addr", i);
-                    let id_span = ("drawer-cfg-span", i);
-                    let mut row = div()
-                        .flex()
-                        .flex_row()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .w(px(112.0))
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(rgb(0xcbd5e1))
-                                .child(entry.label.clone()),
-                        )
-                        .child(cfg_input(
-                            id_addr,
-                            EditField::CfgAddr(i),
-                            if entry.kind.is_bitmap_signal() {
-                                "地址:位"
-                            } else {
-                                "寄存器地址"
-                            },
-                            86.0,
-                            &entry.addr,
-                            editing_field,
-                            cx,
-                        ));
-
-                    if entry.has_span() {
-                        row = row.child(cfg_input(
-                            id_span,
-                            EditField::CfgSpan(i),
-                            "数量",
-                            46.0,
-                            &entry.span,
-                            editing_field,
-                            cx,
-                        ));
-                        row = row.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0x64748b))
-                                .child(entry.span_hint),
-                        );
-                    }
-                    rows = rows.child(row);
-                }
-
-                let mut common = div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .gap_2()
-                    .child(mode_bar)
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(rgb(0x64748b))
-                            .child("导入 Excel 后自动回填到这里方便修改；也可手动填写后应用生成点表。地址:位 例 40020:0 · 寄存器 例 40009"),
-                    );
-
-                if let Some(err) = config_error {
-                    common = common.child(
-                        div()
-                            .flex_shrink_0()
-                            .px_2()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(rgb(0x4c0519))
-                            .border_1()
-                            .border_color(rgb(0xf43f5e))
-                            .text_xs()
-                            .text_color(rgb(0xfecdd3))
-                            .child(err.to_string()),
-                    );
-                }
-
-                common = common
-                    .child(rows)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                dark_btn("cfg-reset", "清空", BtnStyle::Ghost)
-                                    .on_click(cx.listener(|this, _, _, cx| this.reset_manual_config(cx))),
-                            )
-                            .child(
-                                dark_btn("cfg-reload", "从点表读取", BtnStyle::Normal)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.reload_manual_config_from_table(cx)
-                                    })),
-                            )
-                            .child(
-                                dark_btn("cfg-apply", "应用配置", BtnStyle::Success)
-                                    .flex_1()
-                                    .on_click(cx.listener(|this, _, _, cx| this.apply_manual_config(cx))),
-                            ),
-                    );
-                common.into_any_element()
-            } else {
-                let mut pt_list = div()
+            let mut pt_list = div()
                     .id("pt-list-scroll")
                     .flex()
                     .flex_col()
@@ -569,7 +398,6 @@ pub fn render_right_drawer(
                     .min_h(px(0.0))
                     .gap_2()
                     .pt_2()
-                    .child(mode_bar)
                     .child(
                         div()
                             .flex()
@@ -731,7 +559,6 @@ pub fn render_right_drawer(
                     })
                     .child(pt_list)
                     .into_any_element()
-            }
         }
     };
 
@@ -751,46 +578,3 @@ pub fn render_right_drawer(
         .child(body)
 }
 
-/// 抽屉内公共配置输入框：点击后进入编辑态（由 PulseScopeApp::handle_key_down 处理输入）
-fn cfg_input(
-    id: (&'static str, usize),
-    field: EditField,
-    placeholder: &'static str,
-    width: f32,
-    raw: &str,
-    editing_field: Option<EditField>,
-    cx: &mut Context<PulseScopeApp>,
-) -> impl IntoElement {
-    let active = editing_field == Some(field);
-    let raw_empty = raw.is_empty();
-    let display = if active {
-        format!("{}|", raw)
-    } else if raw_empty {
-        placeholder.to_string()
-    } else {
-        raw.to_string()
-    };
-    div()
-        .id(id)
-        .w(px(width))
-        .flex_shrink_0()
-        .px_1p5()
-        .py_1()
-        .rounded_md()
-        .bg(rgb(0x0b0f17))
-        .border_1()
-        .border_color(if active { rgb(0x38bdf8) } else { rgb(0x334155) })
-        .text_xs()
-        .text_color(if raw_empty {
-            rgb(0x64748b)
-        } else {
-            rgb(0xf8fafc)
-        })
-        .cursor_pointer()
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.editing_field = Some(field);
-            window.focus(&this.focus_handle, cx);
-            cx.notify();
-        }))
-        .child(display)
-}

@@ -4,7 +4,6 @@ mod decoder;
 mod excel;
 mod history;
 mod model;
-mod point_config;
 mod poller;
 mod ui;
 mod wizard;

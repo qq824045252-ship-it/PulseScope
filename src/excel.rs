@@ -204,7 +204,8 @@ pub fn parse_bms_matrix(matrix: &[Vec<String>], source_name: String) -> Result<B
                 || desc.contains("压力")
                 || desc.contains("压差")
                 || desc.contains("温度")
-                || desc.contains("电流"))
+                || desc.contains("电流")
+                || note.contains("模拟量"))
         {
             tag = "工艺模拟量";
             table.analogs.push(AnalogChannel {
@@ -342,8 +343,7 @@ pub fn parse_bms_matrix(matrix: &[Vec<String>], source_name: String) -> Result<B
 
 /// 根据实际解析出的点位，动态组装单一数据驱动视图（不预设任何自带视图/配置）
 ///
-/// 该函数同时被 Excel 导入解析 (`parse_bms_matrix`) 与手动公共配置构建
-/// (`point_config::CommonConfig::to_table`) 共用，保证两条路径生成完全一致的点表结构。
+/// 由 Excel 导入解析 (`parse_bms_matrix`) 调用，按实际识别到的点位构建初始监控视图。
 pub fn build_dynamic_views(table: &mut BmsPointTable, generic_ch_bitmap: BTreeMap<u16, BitBinding>) {
     table.views.clear();
     table.group_options.clear();

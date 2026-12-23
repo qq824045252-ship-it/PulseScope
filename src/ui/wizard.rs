@@ -1114,9 +1114,32 @@ fn render_step3(
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(rgb(0x64748b))
-                        .child("地址为 Holding Register 十进制地址"),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x64748b))
+                                .child("地址为 Holding Register (≥ 40001)"),
+                        )
+                        .child(
+                            dark_btn("wiz-ana-add", "+ 新增模拟量", BtnStyle::Normal).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    let next_no = this.wizard_profile.analogs.len() + 1;
+                                    this.wizard_profile.analogs.push(
+                                        crate::wizard::WizardAnalogItem {
+                                            name: format!("模拟量 {}", next_no),
+                                            addr: String::new(),
+                                            enabled: true,
+                                        },
+                                    );
+                                    this.wizard_error = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
                 ),
         );
 
@@ -1139,16 +1162,18 @@ fn render_step3(
                         if let Some(a) = this.wizard_profile.analogs.get_mut(idx) {
                             a.enabled = !a.enabled;
                         }
+                        this.sync_wizard_probe(cx);
                         cx.notify();
                     })),
                 )
-                .child(
-                    div()
-                        .w(px(96.0))
-                        .text_xs()
-                        .text_color(if item.enabled { rgb(0xe2e8f0) } else { rgb(0x64748b) })
-                        .child(item.name.clone()),
-                )
+                .child(render_wiz_input(
+                    app,
+                    ("wiz-ana-name", idx),
+                    "点位名称",
+                    EditField::WizAnalogName(idx),
+                    112.0,
+                    cx,
+                ))
                 .child(render_wiz_input(
                     app,
                     ("wiz-ana-addr", idx),
@@ -1168,6 +1193,19 @@ fn render_step3(
                         .text_xs()
                         .text_color(probe_color)
                         .child(probe_text),
+                )
+                .child(
+                    dark_btn(("wiz-ana-del", idx), "×", BtnStyle::Ghost).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if idx < this.wizard_profile.analogs.len() {
+                                this.wizard_profile.analogs.remove(idx);
+                                this.editing_field = None;
+                                this.wizard_error = None;
+                                this.sync_wizard_probe(cx);
+                                cx.notify();
+                            }
+                        },
+                    )),
                 ),
         );
     }
@@ -1377,9 +1415,15 @@ pub fn render_wizard_modal(
                                         })),
                                 )
                                 .child(
-                                    dark_btn("wiz-save-json", "保存方案 (.json)", BtnStyle::Ghost)
+                                    dark_btn("wiz-save-json", "另存为方案 (.json)", BtnStyle::Ghost)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.save_wizard_json(cx);
+                                        })),
+                                )
+                                .child(
+                                    dark_btn("wiz-save-xlsx", "另存为点表 (.xlsx)", BtnStyle::Normal)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_wizard_xlsx(cx);
                                         })),
                                 ),
                         )

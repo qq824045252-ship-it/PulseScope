@@ -24,7 +24,6 @@ use crate::model::{
     AnalogChannel, BitBinding, BmsPointTable, ChamberSource, GroupOption, GroupSpec, IndexBinding,
     ParsedRowInfo, PoppetPolarity, PulseSource, ViewSpec,
 };
-use crate::point_config::bitmap_at;
 
 /// 清灰工艺模式（由人显式选择，软件不靠通用点表自动猜测）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -591,22 +590,31 @@ impl WizardProfile {
             if !a.enabled || a.addr.trim().is_empty() {
                 continue;
             }
-            let (addr, bit) = parse_hr_address(a.addr.trim(), &format!("模拟量「{}」", a.name))?;
+            let raw_name = a.name.trim();
+            let (addr, bit) = parse_hr_address(
+                a.addr.trim(),
+                &format!("模拟量「{}」", if raw_name.is_empty() { "未命名" } else { raw_name }),
+            )?;
             if bit.is_some() {
                 bail!("模拟量「{}」应为 Int 寄存器地址: {}", a.name, a.addr);
             }
+            let display_name = if raw_name.is_empty() {
+                format!("模拟量 {}", addr)
+            } else {
+                raw_name.to_string()
+            };
             table.analogs.push(AnalogChannel {
-                name: a.name.clone(),
+                name: display_name.clone(),
                 addr,
-                note: String::new(),
+                note: "工艺模拟量".into(),
             });
             table.enabled_analogs.insert(addr);
             table.effective_rows.push(ParsedRowInfo {
-                desc: a.name.clone(),
+                desc: display_name,
                 tag: "工艺模拟量".into(),
                 addr_str: addr.to_string(),
                 is_bitmap: false,
-                note: String::new(),
+                note: "工艺模拟量".into(),
             });
         }
 
@@ -635,8 +643,11 @@ impl WizardProfile {
                 mismatch_timeout_ms = lane_mismatch_ms;
             }
 
+            let lane_total = self.lanes.len();
             let pulse_source = build_pulse_source(
                 &lane_name,
+                idx,
+                lane_total,
                 lane.pulse_kind,
                 &lane.pulse_addr,
                 n_ch,
@@ -743,8 +754,15 @@ impl WizardProfile {
                             } else if idx == 1 {
                                 table.chamber_b_idx = Some(bind.clone());
                             }
+                            let ch_desc = if lane_total >= 2 && idx == 0 {
+                                format!("{} 箱体号A（1～{}）", lane_name, n_ch)
+                            } else if idx == 1 {
+                                format!("{} 箱体号B（1～{}）", lane_name, n_ch)
+                            } else {
+                                format!("{} 箱体号（1～{}）", lane_name, n_ch)
+                            };
                             table.effective_rows.push(ParsedRowInfo {
-                                desc: format!("{} 箱体号（1～{}）", lane_name, n_ch),
+                                desc: ch_desc,
                                 tag: "箱体号(Int)".into(),
                                 addr_str: addr.to_string(),
                                 is_bitmap: false,
@@ -760,8 +778,15 @@ impl WizardProfile {
                                     &d.left_ch_bitmap
                                 }
                             });
+                            let ch_label = if lane_total >= 2 && idx == 0 {
+                                format!("{} 左岸箱体", lane_name)
+                            } else if idx == 1 {
+                                format!("{} 右岸箱体", lane_name)
+                            } else {
+                                format!("{} 箱体", lane_name)
+                            };
                             let map = build_bitmap_from_addr(
-                                &format!("{} 箱体号", lane_name),
+                                &ch_label,
                                 &lane.chamber_addr,
                                 n_ch,
                                 dict_map,
@@ -844,7 +869,7 @@ impl WizardProfile {
                 let n = count.trim().parse::<u16>().unwrap_or(1).clamp(1, 64);
                 let base_bit = bit.unwrap_or(0);
                 for i in 0..n {
-                    let (a, _) = crate::point_config::bitmap_at(base, base_bit, i);
+                    let (a, _) = bitmap_at(base, base_bit, i);
                     out.push(a);
                 }
             }
@@ -897,7 +922,7 @@ impl WizardProfile {
                         if base >= 40001 {
                             let base_bit = bit.unwrap_or(0);
                             for i in 0..n as u16 {
-                                let (a, _) = crate::point_config::bitmap_at(base, base_bit, i);
+                                let (a, _) = bitmap_at(base, base_bit, i);
                                 out.push(a);
                             }
                         }
@@ -1156,8 +1181,19 @@ fn build_bitmap_from_addr(
     Ok(map)
 }
 
+/// 连续 Bitmap 位映射：支持跨寄存器（如 40032:0 起 24 箱 → 40032:0..15 + 40033:0..7）。
+pub fn bitmap_at(base_addr: u16, base_bit: u8, index: u16) -> (u16, u8) {
+    let offset = base_bit as u32 + index as u32;
+    (
+        base_addr.saturating_add((offset / 16) as u16),
+        (offset % 16) as u8,
+    )
+}
+
 fn build_pulse_source(
     lane_name: &str,
+    idx: usize,
+    lane_total: usize,
     kind: PulseSignalKind,
     addr_raw: &str,
     n_ch: u16,
@@ -1175,8 +1211,15 @@ fn build_pulse_source(
             if bit.is_some() {
                 bail!("{} 脉冲阀为 Int 类型，不应带位号: {}", lane_name, addr_raw);
             }
+            let pulse_desc = if lane_total >= 2 && idx == 0 {
+                format!("{} 脉冲阀A（1～{}）", lane_name, n_vl)
+            } else if idx == 1 {
+                format!("{} 脉冲阀B（1～{}）", lane_name, n_vl)
+            } else {
+                format!("{} 脉冲阀号（1～{}）", lane_name, n_vl)
+            };
             table.effective_rows.push(ParsedRowInfo {
-                desc: format!("{} 脉冲阀号（1～{}）", lane_name, n_vl),
+                desc: pulse_desc,
                 tag: "脉冲阀(Int)".into(),
                 addr_str: addr.to_string(),
                 is_bitmap: false,
@@ -1818,5 +1861,73 @@ mod tests {
         assert!(addrs.contains(&40021), "20 箱跨 2 个寄存器");
         assert!(addrs.contains(&40028));
         assert!(!addrs.contains(&20));
+    }
+
+    #[test]
+    fn test_wizard_save_as_xlsx_roundtrip_offline_and_custom_analog() {
+        let mut profile = WizardProfile::default_single();
+        let lane = &mut profile.lanes[0];
+        lane.chamber_count = "4".into();
+        lane.valve_count = "3".into();
+        lane.poppet_action_kind = PoppetActionKind::DualBit;
+        lane.poppet_on_addr = "40020:0".into();
+        lane.poppet_off_addr = "40024:0".into();
+        lane.poppet_status_kind = PoppetStatusKind::SingleCloseLimit;
+        lane.poppet_close_addr = "40026:0".into();
+        lane.pulse_addr = "40028:0".into();
+        profile.analogs.push(WizardAnalogItem {
+            name: "风机频率".into(),
+            addr: "40010".into(),
+            enabled: true,
+        });
+
+        let (table, _) = profile.to_point_table(None).unwrap();
+        let out_path = std::env::temp_dir().join("pulsescope_test_roundtrip_offline.xlsx");
+        crate::excel::export_bms_template_xlsx(&table, &out_path).unwrap();
+        let reloaded = crate::excel::load_bms_excel(&out_path).unwrap();
+        let _ = std::fs::remove_file(&out_path);
+
+        assert_eq!(reloaded.poppet_coil_on.len(), 4);
+        assert_eq!(reloaded.poppet_coil_off.len(), 4);
+        assert_eq!(reloaded.poppet_limit_close.len(), 4);
+        assert_eq!(reloaded.pulse_bitmap.len(), 3);
+        assert!(
+            reloaded
+                .analogs
+                .iter()
+                .any(|a| a.name == "风机频率" && a.addr == 40010),
+            "自定义模拟量另存为 .xlsx 后应能被重新导入识别"
+        );
+    }
+
+    #[test]
+    fn test_wizard_save_as_xlsx_roundtrip_dual_online_int() {
+        let mut profile = WizardProfile::default_single();
+        profile.set_lane_count(2);
+        profile.set_all_lanes_mode(CleaningMode::Online);
+        profile.lanes[0].chamber_kind = ChamberSignalKind::IntIndex;
+        profile.lanes[0].chamber_addr = "40009".into();
+        profile.lanes[0].chamber_count = "12".into();
+        profile.lanes[0].pulse_kind = PulseSignalKind::IntIndex;
+        profile.lanes[0].pulse_addr = "40015".into();
+        profile.lanes[0].valve_count = "13".into();
+
+        profile.lanes[1].chamber_kind = ChamberSignalKind::IntIndex;
+        profile.lanes[1].chamber_addr = "40010".into();
+        profile.lanes[1].chamber_count = "10".into();
+        profile.lanes[1].pulse_kind = PulseSignalKind::IntIndex;
+        profile.lanes[1].pulse_addr = "40016".into();
+        profile.lanes[1].valve_count = "11".into();
+
+        let (table, _) = profile.to_point_table(None).unwrap();
+        let out_path = std::env::temp_dir().join("pulsescope_test_roundtrip_dual_online.xlsx");
+        crate::excel::export_bms_template_xlsx(&table, &out_path).unwrap();
+        let reloaded = crate::excel::load_bms_excel(&out_path).unwrap();
+        let _ = std::fs::remove_file(&out_path);
+
+        assert_eq!(reloaded.chamber_a_idx.as_ref().map(|b| (b.addr, b.max_val)), Some((40009, 12)));
+        assert_eq!(reloaded.chamber_b_idx.as_ref().map(|b| (b.addr, b.max_val)), Some((40010, 10)));
+        assert_eq!(reloaded.pulse_a_idx.as_ref().map(|b| (b.addr, b.max_val)), Some((40015, 13)));
+        assert_eq!(reloaded.pulse_b_idx.as_ref().map(|b| (b.addr, b.max_val)), Some((40016, 11)));
     }
 }

@@ -443,7 +443,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
-    use crate::point_config::CommonConfig;
+    use crate::wizard::{PoppetActionKind, WizardProfile};
 
     /// 极简 Modbus TCP 从站：只应答 FC03（保持寄存器读），返回固定寄存器表。
     fn spawn_mock_modbus_slave(regs: Vec<u16>) -> (u16, Arc<AtomicBool>) {
@@ -496,25 +496,15 @@ mod tests {
     }
 
     fn sample_table() -> BmsPointTable {
-        let mut cfg = CommonConfig::defaults();
-        for e in &mut cfg.entries {
-            match e.id.as_str() {
-                "poppet:coil_on" => {
-                    e.addr = "40020:0".into();
-                    e.span = "12".into();
-                }
-                "poppet:coil_off" => {
-                    e.addr = "40024:0".into();
-                    e.span = "12".into();
-                }
-                "pulse:bitmap" => {
-                    e.addr = "40028:0".into();
-                    e.span = "13".into();
-                }
-                _ => {}
-            }
-        }
-        cfg.to_table().unwrap()
+        let mut profile = WizardProfile::default_single();
+        let lane = &mut profile.lanes[0];
+        lane.chamber_count = "12".into();
+        lane.valve_count = "13".into();
+        lane.poppet_action_kind = PoppetActionKind::DualBit;
+        lane.poppet_on_addr = "40020:0".into();
+        lane.poppet_off_addr = "40024:0".into();
+        lane.pulse_addr = "40028:0".into();
+        profile.to_point_table(None).unwrap().0
     }
 
     #[test]
@@ -564,7 +554,7 @@ mod tests {
             "没有任何已应用的点表时不得凭空产生探测数据帧"
         );
 
-        // 2) 此时再应用手动公共配置（导入路径同理），立即开始按点表解码出帧。
+        // 2) 此时再应用向导/导入点表，立即开始按点表解码出帧。
         let _ = cmd_tx.send(PollerCmd::SetTable(sample_table()));
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         let mut frame = None;
