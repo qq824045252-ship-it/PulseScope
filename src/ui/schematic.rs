@@ -81,7 +81,7 @@ fn summarize_global_poppets(_table: &BmsPointTable, frame: &DecodedFrame) -> Vec
         }
         if g.has_coil_on || g.has_coil_off {
             has_coil = true;
-            coil_max_ch = coil_max_ch.max(g.chambers.len() as u16);
+            coil_max_ch += g.chambers.len() as u16;
             for ch in &g.chambers {
                 match ch.coil_state {
                     PoppetState::Closed => coil_on_c += 1,
@@ -94,7 +94,7 @@ fn summarize_global_poppets(_table: &BmsPointTable, frame: &DecodedFrame) -> Vec
         }
         if g.has_limit_open || g.has_limit_close {
             has_limit = true;
-            limit_max_ch = limit_max_ch.max(g.chambers.len() as u16);
+            limit_max_ch += g.chambers.len() as u16;
             for ch in &g.chambers {
                 match ch.limit_state {
                     PoppetState::Closed => limit_close_c += 1,

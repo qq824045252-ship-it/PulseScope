@@ -364,7 +364,15 @@ impl WizardProfile {
         }
         let mut lanes = Vec::with_capacity(groups.len());
         for (idx, g) in groups.iter().enumerate() {
-            let short = g.name.split('·').next().unwrap_or(&g.name).trim();
+            let short = g
+                .name
+                .split('·')
+                .next()
+                .unwrap_or(&g.name)
+                .trim()
+                .trim_end_matches("(离线)")
+                .trim_end_matches("(在线)")
+                .trim();
             let mut lane = WizardLaneConfig::new_lane(idx, CleaningMode::Offline);
             if !short.is_empty() {
                 lane.name = short.to_string();
@@ -1747,6 +1755,36 @@ mod tests {
         assert_eq!(p.lanes[1].pulse_kind, PulseSignalKind::IntIndex);
         p.set_lane_mode(1, CleaningMode::Offline);
         assert_eq!(p.lanes[1].pulse_kind, PulseSignalKind::SharedBitmap);
+    }
+
+    #[test]
+    fn test_from_point_table_does_not_stack_mode_suffix_into_lane_name() {
+        let mut prof = WizardProfile::default_single();
+        prof.set_lane_count(2);
+        prof.uniform_mode = false;
+        prof.lanes[0].mode = CleaningMode::Offline;
+        prof.lanes[0].name = "A 路".into();
+        prof.lanes[0].poppet_action_kind = PoppetActionKind::SingleBit;
+        prof.lanes[0].poppet_on_addr = "40020:0".into();
+        prof.lanes[0].pulse_addr = "40028:0".into();
+        prof.lanes[1].mode = CleaningMode::Online;
+        prof.lanes[1].name = "B 路".into();
+        prof.lanes[1].chamber_addr = "40011".into();
+        prof.lanes[1].pulse_addr = "40017".into();
+
+        let (tbl, _) = prof.to_point_table(None).unwrap();
+        let back = WizardProfile::from_point_table(&tbl).unwrap();
+        assert_eq!(back.lanes[0].name, "A 路");
+        assert_eq!(back.lanes[1].name, "B 路");
+
+        // 反复打开向导再应用，后缀不应叠加
+        let (tbl2, _) = back.to_point_table(None).unwrap();
+        let back2 = WizardProfile::from_point_table(&tbl2).unwrap();
+        assert_eq!(back2.lanes[0].name, "A 路");
+        assert_eq!(back2.lanes[1].name, "B 路");
+        let (tbl3, _) = back2.to_point_table(None).unwrap();
+        assert_eq!(tbl3.views[0].groups[0].name, "A 路 (离线) · 12箱×13阀");
+        assert_eq!(tbl3.views[0].groups[1].name, "B 路 (在线) · 12箱×13阀");
     }
 
     #[test]

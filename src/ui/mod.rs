@@ -185,6 +185,8 @@ pub struct PulseScopeApp {
     pub point_dict: Option<BmsPointTable>,
     /// 尚未应用点表时配置引导的临时只读探测帧（不进入历史曲线）
     pub probe_frame: Option<DecodedFrame>,
+    /// 最近一次下发给 poller 的向导临时探测地址集（用于去重，避免每帧重复发送）
+    pub last_probe_addrs: Vec<u16>,
     // 点表页内切换：false = Excel 点位，true = 公共配置（不弹窗，均在诊断抽屉内）
     pub pt_common_mode: bool,
     // 导入配置与手动配置共用的公共配置项
@@ -264,22 +266,10 @@ impl PulseScopeApp {
                             } else if app.history.push_frame(frame) {
                                 app.log_scroll_handle.scroll_to_bottom();
                             }
-                            // 向导打开期间持续同步草稿地址（路数/模式/信号类型变化后无需重新输入即可探测）
+                            // 向导打开期间持续同步草稿地址（路数/模式/信号类型变化后无需重新输入即可探测）；
+                            // sync_wizard_probe 内部按地址集合去重，避免每帧都下发 SetProbeAddrs。
                             if app.show_wizard_modal {
-                                let mut addrs: Vec<u16> = app
-                                    .wizard_profile
-                                    .draft_addresses()
-                                    .into_iter()
-                                    .filter(|a| *a >= 40001)
-                                    .collect();
-                                if let Some(dict) = app.point_dict.as_ref() {
-                                    addrs.extend(
-                                        dict.all_addresses().into_iter().filter(|a| *a >= 40001),
-                                    );
-                                }
-                                addrs.sort_unstable();
-                                addrs.dedup();
-                                let _ = app.cmd_tx.send(PollerCmd::SetProbeAddrs(addrs));
+                                app.sync_wizard_probe(cx);
                             }
                         }
                         PollerEvent::ConnState(st, msg) => {
@@ -345,6 +335,7 @@ impl PulseScopeApp {
             wizard_error: None,
             point_dict: None,
             probe_frame: None,
+            last_probe_addrs: Vec::new(),
             pt_common_mode: false,
             manual_config: CommonConfig::defaults(),
             config_error: None,
@@ -777,8 +768,14 @@ impl PulseScopeApp {
         self.show_wizard_modal = false;
         self.editing_field = None;
         self.probe_frame = None;
-        let _ = self.cmd_tx.send(PollerCmd::SetProbeAddrs(Vec::new()));
+        self.clear_wizard_probe();
         cx.notify();
+    }
+
+    /// 清空轮询线程的临时探测地址集（并重置去重状态）。
+    pub fn clear_wizard_probe(&mut self) {
+        self.last_probe_addrs.clear();
+        let _ = self.cmd_tx.send(PollerCmd::SetProbeAddrs(Vec::new()));
     }
 
     /// 将当前向导草稿中已填写的地址（含点表字典地址）下发给 poller 做临时只读探测，
@@ -798,6 +795,10 @@ impl PulseScopeApp {
         }
         addrs.sort_unstable();
         addrs.dedup();
+        if addrs == self.last_probe_addrs {
+            return;
+        }
+        self.last_probe_addrs = addrs.clone();
         let _ = self.cmd_tx.send(PollerCmd::SetProbeAddrs(addrs));
     }
 
@@ -863,7 +864,7 @@ impl PulseScopeApp {
                 self.probe_frame = None;
                 self.ai_bridge
                     .update(&self.source, self.conn_state, &self.table, &self.history);
-                let _ = self.cmd_tx.send(PollerCmd::SetProbeAddrs(Vec::new()));
+                self.clear_wizard_probe();
                 let _ = self.cmd_tx.send(PollerCmd::SetTable(wire));
                 cx.notify();
             }

@@ -533,13 +533,17 @@ impl BmsPointTable {
                 if !has_any {
                     continue;
                 }
-                let n = g.chamber_count;
-                let m = g.valve_count;
-                g.name = if m > 0 {
-                    format!("提升阀 · {}箱×{}阀", n, m)
-                } else {
-                    format!("提升阀 · {}箱", n)
-                };
+                // 仅旧统一 `poppet` 分组改写成汇总名；向导生成的 lane-1 / lane-2 等
+                // 分组保留用户自定义通道名，避免开关信号后被覆盖成相同名称。
+                if opt.key == "poppet" {
+                    let n = g.chamber_count;
+                    let m = g.valve_count;
+                    g.name = if m > 0 {
+                        format!("提升阀 · {}箱×{}阀", n, m)
+                    } else {
+                        format!("提升阀 · {}箱", n)
+                    };
+                }
             }
             groups.push(g);
         }
@@ -551,8 +555,15 @@ impl BmsPointTable {
         } else {
             format!("点表数据 · {}组", groups.len())
         };
+        // 保留现有视图 id（如向导生成的 "wizard"），否则开关信号后会被重置为
+        // "point-table"，导致向导视图的顶部引导条重新弹出。
+        let view_id = self
+            .views
+            .first()
+            .map(|v| v.id.clone())
+            .unwrap_or_else(|| "point-table".to_string());
         self.views = vec![ViewSpec {
-            id: "point-table".into(),
+            id: view_id,
             label,
             groups,
         }];
@@ -850,5 +861,36 @@ mod tests {
         assert_eq!(tbl.poppet_coil_off.get(&1).unwrap().addr, 40021);
         assert_eq!(tbl.poppet_limit_open.get(&1).unwrap().addr, 40022);
         assert_eq!(tbl.poppet_limit_close.get(&1).unwrap().addr, 40023);
+    }
+
+    #[test]
+    fn test_signal_toggle_preserves_lane_names_and_view_id() {
+        let mut prof = crate::wizard::WizardProfile::default_single();
+        prof.set_lane_count(2);
+        prof.uniform_mode = false;
+        prof.lanes[0].mode = crate::wizard::CleaningMode::Offline;
+        prof.lanes[0].name = "A 路".into();
+        prof.lanes[0].poppet_action_kind = crate::wizard::PoppetActionKind::SingleBit;
+        prof.lanes[0].poppet_on_addr = "40020:0".into();
+        prof.lanes[0].pulse_addr = "40028:0".into();
+        prof.lanes[1].mode = crate::wizard::CleaningMode::Offline;
+        prof.lanes[1].name = "B 路".into();
+        prof.lanes[1].poppet_action_kind = crate::wizard::PoppetActionKind::SingleBit;
+        prof.lanes[1].poppet_on_addr = "40024:0".into();
+        prof.lanes[1].pulse_addr = "40032:0".into();
+        let (mut tbl, _) = prof.to_point_table(None).unwrap();
+        assert_eq!(tbl.views[0].id, "wizard");
+        let names_before: Vec<String> = tbl.views[0].groups.iter().map(|g| g.name.clone()).collect();
+        assert!(names_before[0].starts_with("A 路 (离线)"));
+        assert!(names_before[1].starts_with("B 路 (离线)"));
+
+        // 开关任一 lane 的线圈信号后，两路名称与视图 id 都不应被覆盖
+        tbl.set_signal_enabled("lane-1:poppet_on", false);
+        tbl.set_signal_enabled("lane-1:poppet_on", true);
+        tbl.set_group_enabled("lane-2", false);
+        tbl.set_group_enabled("lane-2", true);
+        assert_eq!(tbl.views[0].id, "wizard");
+        let names_after: Vec<String> = tbl.views[0].groups.iter().map(|g| g.name.clone()).collect();
+        assert_eq!(names_after, names_before);
     }
 }
