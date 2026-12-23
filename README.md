@@ -38,3 +38,13 @@ cargo run -- --import 'examples/[IO]模板.xlsx' --connect 127.0.0.1:5020 --poll
 - `--poll-ms <ms>` / `PULSESCOPE_POLL_MS`：轮询周期，最小 50ms
 
 无效参数只产生警告（stderr 与控制台流水），不会阻止应用启动；不提供任何参数时行为与原先一致。
+
+## 开源许可
+
+本项目以 [MIT License](LICENSE) 开源，欢迎提交 Issue 与 Pull Request。
+
+## 贡献
+
+1. Fork 本仓库并创建特性分支
+2. 运行 `cargo test` 确保全部测试通过
+3. 提交 Pull Request 到 `main` 分支
