@@ -154,6 +154,12 @@ fn format_frame_compact(f: &DecodedFrame) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
+            let active_ch_nums = g
+                .active_ch_nums
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
             let active_pulse_vals = g
                 .active_pulse_vals
                 .iter()
@@ -161,12 +167,13 @@ fn format_frame_compact(f: &DecodedFrame) -> String {
                 .collect::<Vec<_>>()
                 .join(",");
             format!(
-                r#"{{"name":"{}","offline":{},"coil_on_ch":{},"limit_close_ch":{},"active_ch":{},"pulse_v":{},"pulse_vals":[{}],"conflict":{},"mismatch":{},"active":[{}]}}"#,
+                r#"{{"name":"{}","offline":{},"coil_on_ch":{},"limit_close_ch":{},"active_ch":{},"active_chs":[{}],"pulse_v":{},"pulse_vals":[{}],"conflict":{},"mismatch":{},"active":[{}]}}"#,
                 esc(&g.name),
                 g.is_offline,
                 g.coil_on_ch,
                 g.limit_close_ch,
                 g.active_ch_num,
+                active_ch_nums,
                 g.active_pulse_val,
                 active_pulse_vals,
                 g.has_conflict,
@@ -214,22 +221,31 @@ pub fn build_snapshot_json(
         .collect::<Vec<_>>()
         .join(",");
 
-    let tm = &history.timing;
-    let timing_json = format!(
-        r#"{{"pulse_interval_ms":{},"avg_pulse_interval_ms":{},"pulse_width_ms":{},"chamber_cycle_down_to_lift_ms":{},"avg_chamber_cycle_ms":{},"poppet_lift_to_lift_interval_ms":{},"poppet_lift_pair":"{}","full_round_all_chambers_ms":{},"estimated_full_round_ms":{},"round_progress":"{}/{}","completed_rounds":{}}}"#,
-        opt_u64_json(tm.pulse_interval_ms),
-        opt_u64_json(tm.avg_pulse_interval_ms()),
-        opt_u64_json(tm.last_pulse_width_ms),
-        opt_u64_json(tm.chamber_cycle_ms),
-        opt_u64_json(tm.avg_chamber_cycle_ms()),
-        opt_u64_json(tm.poppet_lift_interval_ms),
-        esc(&tm.poppet_lift_pair),
-        opt_u64_json(tm.full_round_cycle_ms),
-        opt_u64_json(tm.estimated_full_round_ms()),
-        tm.round_completed.len(),
-        tm.total_chambers,
-        tm.completed_rounds
-    );
+    let fmt_timing = |tm: &crate::history::TimingStats| {
+        format!(
+            r#"{{"group":"{}","pulse_interval_ms":{},"avg_pulse_interval_ms":{},"pulse_width_ms":{},"chamber_cycle_down_to_lift_ms":{},"avg_chamber_cycle_ms":{},"poppet_lift_to_lift_interval_ms":{},"poppet_lift_pair":"{}","full_round_all_chambers_ms":{},"estimated_full_round_ms":{},"round_progress":"{}/{}","completed_rounds":{}}}"#,
+            esc(&tm.active_group_key),
+            opt_u64_json(tm.pulse_interval_ms),
+            opt_u64_json(tm.avg_pulse_interval_ms()),
+            opt_u64_json(tm.last_pulse_width_ms),
+            opt_u64_json(tm.chamber_cycle_ms),
+            opt_u64_json(tm.avg_chamber_cycle_ms()),
+            opt_u64_json(tm.poppet_lift_interval_ms),
+            esc(&tm.poppet_lift_pair),
+            opt_u64_json(tm.full_round_cycle_ms),
+            opt_u64_json(tm.estimated_full_round_ms()),
+            tm.round_completed.len(),
+            tm.total_chambers,
+            tm.completed_rounds
+        )
+    };
+    let timing_json = fmt_timing(&history.timing);
+    let group_timings_json = history
+        .group_timings
+        .iter()
+        .map(fmt_timing)
+        .collect::<Vec<_>>()
+        .join(",");
 
     let recent_frames = history
         .frames
@@ -270,13 +286,14 @@ pub fn build_snapshot_json(
         .unwrap_or_default();
 
     format!(
-        r#"{{"tool":"PulseScope","conn_state":"{}","source":"{}","table":"{}","effective_points":{},"fc03_ranges":[{}],"timing_stats":{},"latest_registers":{{{}}},"recent_frames":[{}],"recent_logs":[{}]}}"#,
+        r#"{{"tool":"PulseScope","conn_state":"{}","source":"{}","table":"{}","effective_points":{},"fc03_ranges":[{}],"timing_stats":{},"group_timings":[{}],"latest_registers":{{{}}},"recent_frames":[{}],"recent_logs":[{}]}}"#,
         conn_str,
         esc(&source.summary()),
         esc(&table.source_name),
         table.effective_rows.len(),
         ranges,
         timing_json,
+        group_timings_json,
         raw_regs,
         recent_frames,
         recent_logs

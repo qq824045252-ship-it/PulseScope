@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, bail};
 
 use crate::excel::{build_dynamic_views, parse_address_cell};
-use crate::model::{AnalogChannel, BitBinding, BmsPointTable, IndexBinding, ParsedRowInfo};
+use crate::model::{
+    AnalogChannel, BitBinding, BmsPointTable, IndexBinding, ParsedRowInfo, PoppetPolarity,
+};
 
 /// 公共配置项目类型。
 ///
@@ -78,10 +80,21 @@ impl CommonConfigEntry {
     }
 }
 
+/// 从点表抽取时保留的非连续 Bitmap 原始映射（若用户未修改对应地址/数量，应用时原样还原，避免跳位错位）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreservedBitmap {
+    pub orig_addr: String,
+    pub orig_span: String,
+    pub map: BTreeMap<u16, BitBinding>,
+}
+
 /// 导入配置与手动配置共用的公共配置项集合。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommonConfig {
     pub entries: Vec<CommonConfigEntry>,
+    pub poppet_polarity: PoppetPolarity,
+    pub preserved_bitmaps: BTreeMap<String, PreservedBitmap>,
+    pub preserved_status_bits: Vec<BitBinding>,
 }
 
 impl Default for CommonConfig {
@@ -340,7 +353,37 @@ pub fn common_config_from_table(table: &BmsPointTable) -> CommonConfig {
         "箱数",
     ));
 
-    CommonConfig { entries }
+    let mut preserved_bitmaps = BTreeMap::new();
+    let mut keep_bitmap = |id: &str, map: &BTreeMap<u16, BitBinding>| {
+        if !map.is_empty() {
+            if let Some(e) = entries.iter().find(|e| e.id == id) {
+                preserved_bitmaps.insert(
+                    id.to_string(),
+                    PreservedBitmap {
+                        orig_addr: e.addr.clone(),
+                        orig_span: e.span.clone(),
+                        map: map.clone(),
+                    },
+                );
+            }
+        }
+    };
+    keep_bitmap("poppet:coil_on", &table.poppet_coil_on);
+    keep_bitmap("poppet:coil_off", &table.poppet_coil_off);
+    keep_bitmap("poppet:limit_open", &table.poppet_limit_open);
+    keep_bitmap("poppet:limit_close", &table.poppet_limit_close);
+    keep_bitmap("poppet:cmd_down", &table.poppet_cmd_down);
+    keep_bitmap("poppet:cmd_up", &table.poppet_cmd_up);
+    keep_bitmap("pulse:bitmap", &table.pulse_bitmap);
+    keep_bitmap("chamber:left", &table.left_ch_bitmap);
+    keep_bitmap("chamber:right", &table.right_ch_bitmap);
+
+    CommonConfig {
+        entries,
+        poppet_polarity: table.poppet_polarity,
+        preserved_bitmaps,
+        preserved_status_bits: table.status_bits.clone(),
+    }
 }
 
 impl CommonConfig {
@@ -406,7 +449,12 @@ impl CommonConfig {
             entries.push(signal_entry(id, "箱体 Bitmap", label, kind, String::new(), String::new(), "箱数"));
         }
 
-        Self { entries }
+        Self {
+            entries,
+            poppet_polarity: PoppetPolarity::default(),
+            preserved_bitmaps: BTreeMap::new(),
+            preserved_status_bits: Vec::new(),
+        }
     }
 
     pub fn from_table(table: &BmsPointTable) -> Self {
@@ -417,8 +465,19 @@ impl CommonConfig {
     pub fn to_table(&self) -> Result<BmsPointTable> {
         let mut table = BmsPointTable {
             source_name: "手动配置".into(),
+            poppet_polarity: self.poppet_polarity,
+            status_bits: self.preserved_status_bits.clone(),
             ..Default::default()
         };
+        for sb in &self.preserved_status_bits {
+            table.effective_rows.push(ParsedRowInfo {
+                desc: sb.desc.clone(),
+                tag: "除尘器状态".into(),
+                addr_str: format!("{}:{}", sb.addr, sb.bit),
+                is_bitmap: true,
+                note: String::new(),
+            });
+        }
 
         for entry in &self.entries {
             let addr_raw = entry.addr.trim();
@@ -456,6 +515,63 @@ impl CommonConfig {
                     table.enabled_analogs.insert(addr);
                 }
                 kind if kind.is_bitmap_signal() => {
+                    let preserved = self.preserved_bitmaps.get(&entry.id).filter(|p| {
+                        p.orig_addr.trim() == addr_raw && p.orig_span.trim() == entry.span.trim()
+                    });
+                    if let Some(p) = preserved {
+                        let tag = match kind {
+                            CommonItemKind::PoppetCoilOn => "提升阀得电(线圈)",
+                            CommonItemKind::PoppetCoilOff => "提升阀失电(线圈)",
+                            CommonItemKind::PoppetLimitOpen => "提升阀开到位(限位)",
+                            CommonItemKind::PoppetLimitClose => "提升阀关到位(限位)",
+                            CommonItemKind::PoppetCmdDown => "提升阀下压(命令)",
+                            CommonItemKind::PoppetCmdUp => "提升阀上拉(命令)",
+                            CommonItemKind::PulseBitmap => "脉冲阀(Bitmap)",
+                            CommonItemKind::ChamberBitmapLeft => "左岸箱体(Bitmap)",
+                            CommonItemKind::ChamberBitmapRight => "右岸箱体(Bitmap)",
+                            _ => unreachable!("is_bitmap_signal 已覆盖全部分支"),
+                        };
+                        for (&ch, bind) in &p.map {
+                            match kind {
+                                CommonItemKind::PoppetCoilOn => {
+                                    table.poppet_coil_on.insert(ch, bind.clone());
+                                }
+                                CommonItemKind::PoppetCoilOff => {
+                                    table.poppet_coil_off.insert(ch, bind.clone());
+                                }
+                                CommonItemKind::PoppetLimitOpen => {
+                                    table.poppet_limit_open.insert(ch, bind.clone());
+                                }
+                                CommonItemKind::PoppetLimitClose => {
+                                    table.poppet_limit_close.insert(ch, bind.clone());
+                                }
+                                CommonItemKind::PoppetCmdDown => {
+                                    table.poppet_cmd_down.insert(ch, bind.clone());
+                                }
+                                CommonItemKind::PoppetCmdUp => {
+                                    table.poppet_cmd_up.insert(ch, bind.clone());
+                                }
+                                CommonItemKind::PulseBitmap => {
+                                    table.pulse_bitmap.insert(ch, bind.clone());
+                                }
+                                CommonItemKind::ChamberBitmapLeft => {
+                                    table.left_ch_bitmap.insert(ch, bind.clone());
+                                }
+                                CommonItemKind::ChamberBitmapRight => {
+                                    table.right_ch_bitmap.insert(ch, bind.clone());
+                                }
+                                _ => unreachable!(),
+                            }
+                            table.effective_rows.push(ParsedRowInfo {
+                                desc: bind.desc.clone(),
+                                tag: tag.to_string(),
+                                addr_str: format!("{}:{}", bind.addr, bind.bit),
+                                is_bitmap: true,
+                                note: String::new(),
+                            });
+                        }
+                        continue;
+                    }
                     let (base_addr, base_bit) = parse_address_cell(addr_raw).ok_or_else(|| {
                         anyhow::anyhow!(
                             "{}「{}」地址无效: {}（示例 40020:0）",
@@ -826,5 +942,27 @@ mod tests {
             assert!(manual.enabled_groups.contains(key));
         }
         assert!(!manual.views[0].groups.is_empty());
+    }
+
+    #[test]
+    fn test_roundtrip_preserves_non_contiguous_bitmap_and_status_bits() {
+        let rows = vec![
+            vec!["除尘器运行状态".into(), "Bool".into(), "40019:0".into(), "".into()],
+            vec!["提升阀1得电信号".into(), "Bool".into(), "40020:0".into(), "".into()],
+            // 跳过 40020:1（备用位），2# 箱落在 40020:2
+            vec!["提升阀2得电信号".into(), "Bool".into(), "40020:2".into(), "".into()],
+        ];
+        let imported = parse_bms_matrix(&rows, "sparse.xlsx".into()).unwrap();
+        let cfg = CommonConfig::from_table(&imported);
+        let manual = cfg.to_table().unwrap();
+
+        assert_eq!(manual.status_bits.len(), 1);
+        assert_eq!(manual.status_bits[0].addr, 40019);
+        assert_eq!(manual.poppet_coil_on.get(&1).unwrap().bit, 0);
+        assert_eq!(
+            manual.poppet_coil_on.get(&2).unwrap().bit,
+            2,
+            "未修改地址时必须保留非连续位映射，不得改写为连续位"
+        );
     }
 }

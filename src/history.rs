@@ -124,69 +124,9 @@ impl TimingStats {
         set
     }
 
-    /// 按每个分组当前拍实际脉冲阀信号（序号值 / Bitmap 逐位）独立观察时序，
-    /// 不依赖“同箱”或“0 作停顿”假设，也不再有分组首选项限制：
-    /// - 序号 1-2-3-4-5 连续无停顿：每个新阀上升沿结算上一阀脉宽，并记录相邻喷吹间隔
-    /// - 序号 1-0-2-0-3：0 拍自然结算脉宽，下一阀上升沿记录含停顿的真实间隔
-    /// - Bitmap 单/多位、连续或停顿：逐位置位/复位独立计算
-    fn observe_pulses(&mut self, now: Instant, frame: &DecodedFrame) {
-        for (gi, group) in frame.groups.iter().enumerate() {
-            let active_now = Self::active_vals_of(group);
-            // 上一拍活跃、当前拍已落下的阀：结算该阀脉宽
-            let ended: Vec<(usize, u16)> = self
-                .pulse_active
-                .keys()
-                .copied()
-                .filter(|(g, v)| *g == gi && !active_now.contains(v))
-                .collect();
-            for key in ended {
-                if let Some(st) = self.pulse_active.remove(&key) {
-                    let w = now.duration_since(st).as_millis() as u64;
-                    if w >= 20 {
-                        self.last_pulse_width_ms = Some(w);
-                    }
-                }
-            }
-            // 新上升沿：记录相邻喷吹间隔，并按阀独立开始计时本阀脉宽
-            let mut fresh: Vec<u16> = active_now
-                .iter()
-                .copied()
-                .filter(|v| !self.pulse_active.contains_key(&(gi, *v)))
-                .collect();
-            fresh.sort_unstable();
-            for v in fresh {
-                if let Some(prev_edge) = self.pulse_last_edge_at.get(&gi).copied() {
-                    let iv = now.duration_since(prev_edge).as_millis() as u64;
-                    if iv >= 20 {
-                        self.pulse_interval_ms = Some(iv);
-                        if self.pulse_intervals.len() >= 30 {
-                            self.pulse_intervals.pop_front();
-                        }
-                        self.pulse_intervals.push_back(iv);
-                    }
-                }
-                self.pulse_last_edge_at.insert(gi, now);
-                self.pulse_active.insert((gi, v), now);
-            }
-        }
-    }
-
-    pub fn observe(&mut self, frame: &DecodedFrame) {
-        if frame.is_preview {
-            return;
-        }
-        if frame.groups.is_empty() {
-            return;
-        }
-        let group = &frame.groups[0];
-
-        // 点表分组布局变化时整体重置（按全部启用分组生成签名）
-        let key = frame
-            .groups
-            .iter()
-            .map(|g| format!("{}#{}", g.name, g.chambers.len()))
-            .collect::<Vec<_>>()
-            .join("|");
+    /// 仅针对单个分组（一路）进行独立脉冲与箱体时序统计，避免多路并行时互相覆盖。
+    pub fn observe_group(&mut self, now: Instant, group: &crate::model::GroupSnapshot) {
+        let key = format!("{}#{}", group.name, group.chambers.len());
         if self.active_group_key != key {
             self.reset();
             self.active_group_key = key;
@@ -195,21 +135,65 @@ impl TimingStats {
                 self.prev_poppet_states.insert(ch.num, ch.poppet_state);
                 self.prev_online_states.insert(ch.num, ch.active_online);
             }
-            // 首帧仅建立各分组动作阀的基准时刻，不把首帧当作一次上升沿
-            let now = Instant::now();
-            for (gi, g) in frame.groups.iter().enumerate() {
-                for v in Self::active_vals_of(g) {
-                    self.pulse_active.insert((gi, v), now);
-                    self.pulse_last_edge_at.insert(gi, now);
-                }
+            for v in Self::active_vals_of(group) {
+                self.pulse_active.insert((0, v), now);
+                self.pulse_last_edge_at.insert(0, now);
             }
             return;
         }
 
-        let now = Instant::now();
         self.total_chambers = group.chambers.len();
+        self.observe_group_pulses(now, 0, group);
+        self.observe_group_chambers(now, group);
+    }
 
-        self.observe_pulses(now, frame);
+    fn observe_group_pulses(&mut self, now: Instant, gi: usize, group: &crate::model::GroupSnapshot) {
+        let active_now = Self::active_vals_of(group);
+        let ended: Vec<(usize, u16)> = self
+            .pulse_active
+            .keys()
+            .copied()
+            .filter(|(g, v)| *g == gi && !active_now.contains(v))
+            .collect();
+        for key in ended {
+            if let Some(st) = self.pulse_active.remove(&key) {
+                let w = now.duration_since(st).as_millis() as u64;
+                if w >= 20 {
+                    self.last_pulse_width_ms = Some(w);
+                }
+            }
+        }
+        let mut fresh: Vec<u16> = active_now
+            .iter()
+            .copied()
+            .filter(|v| !self.pulse_active.contains_key(&(gi, *v)))
+            .collect();
+        fresh.sort_unstable();
+        for v in fresh {
+            if let Some(prev_edge) = self.pulse_last_edge_at.get(&gi).copied() {
+                let iv = now.duration_since(prev_edge).as_millis() as u64;
+                if iv >= 20 {
+                    self.pulse_interval_ms = Some(iv);
+                    if self.pulse_intervals.len() >= 30 {
+                        self.pulse_intervals.pop_front();
+                    }
+                    self.pulse_intervals.push_back(iv);
+                }
+            }
+            self.pulse_last_edge_at.insert(gi, now);
+            self.pulse_active.insert((gi, v), now);
+        }
+    }
+
+    pub fn observe(&mut self, frame: &DecodedFrame) {
+        if frame.is_preview || frame.groups.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        self.observe_group(now, &frame.groups[0]);
+    }
+
+    fn observe_group_chambers(&mut self, now: Instant, group: &crate::model::GroupSnapshot) {
 
         for ch in &group.chambers {
             let (started, lifted) = if group.is_offline {
@@ -299,7 +283,14 @@ pub struct HistoryRing {
     pub frames: VecDeque<DecodedFrame>,
     /// 从上往下按时间正序追加（最旧在队头 front，最新在队尾 back）
     pub logs: VecDeque<ChangeEvent>,
+    /// 首分组（单路）时序统计（向后兼容既有 UI 入口）
     pub timing: TimingStats,
+    /// 按分组/路独立维护的时序统计（双路/多路并行互不干扰）
+    pub group_timings: Vec<TimingStats>,
+    /// 提升阀动作与限位状态持续不一致的宽限时间（默认 3000ms，避免气动行程过渡误报）
+    pub mismatch_timeout_ms: u64,
+    mismatch_since: BTreeMap<(usize, u16), Instant>,
+    mismatch_reported: BTreeSet<(usize, u16)>,
 }
 
 impl HistoryRing {
@@ -310,12 +301,23 @@ impl HistoryRing {
             frames: VecDeque::with_capacity(max_frames),
             logs: VecDeque::with_capacity(max_logs),
             timing: TimingStats::default(),
+            group_timings: Vec::new(),
+            mismatch_timeout_ms: 3000,
+            mismatch_since: BTreeMap::new(),
+            mismatch_reported: BTreeSet::new(),
         }
+    }
+
+    pub fn timing_for_group(&self, idx: usize) -> Option<&TimingStats> {
+        self.group_timings.get(idx)
     }
 
     pub fn clear_wave(&mut self) {
         self.frames.clear();
         self.timing.reset();
+        self.group_timings.clear();
+        self.mismatch_since.clear();
+        self.mismatch_reported.clear();
     }
 
     /// 点表启用/取消勾选变化后，用新点表重新解码历史帧（保留原始寄存器快照与时间戳）。
@@ -362,21 +364,77 @@ impl HistoryRing {
 
     /// 推入一帧新采样，返回本次是否新增了变化流水（供 UI 自动滚到底部）
     pub fn push_frame(&mut self, frame: DecodedFrame) -> bool {
-        let new_events = self
+        let mut new_events = self
             .frames
             .back()
             .map(|prev| collect_diff_events(prev, &frame))
             .unwrap_or_default();
+        if !frame.is_preview {
+            let now = Instant::now();
+            self.check_action_limit_mismatch(now, &frame, &mut new_events);
+            if self.group_timings.len() != frame.groups.len() {
+                self.group_timings
+                    .resize_with(frame.groups.len(), TimingStats::default);
+            }
+            for (gi, g) in frame.groups.iter().enumerate() {
+                self.group_timings[gi].observe_group(now, g);
+            }
+            if let Some(first) = frame.groups.first() {
+                self.timing.observe_group(now, first);
+            }
+        }
         let added = !new_events.is_empty();
         for ev in new_events {
             self.push_log(ev);
         }
-        self.timing.observe(&frame);
         if self.frames.len() >= self.max_frames {
             self.frames.pop_front();
         }
         self.frames.push_back(frame);
         added
+    }
+
+    fn check_action_limit_mismatch(
+        &mut self,
+        now: Instant,
+        frame: &DecodedFrame,
+        out: &mut Vec<ChangeEvent>,
+    ) {
+        let mut seen = BTreeSet::new();
+        for (gi, g) in frame.groups.iter().enumerate() {
+            if !g.is_offline {
+                continue;
+            }
+            let short_name = g.name.split('·').next().unwrap_or(&g.name).trim();
+            for ch in &g.chambers {
+                let key = (gi, ch.num);
+                if ch.action_limit_mismatch {
+                    seen.insert(key);
+                    let start = *self.mismatch_since.entry(key).or_insert(now);
+                    let elapsed = now.duration_since(start).as_millis() as u64;
+                    if elapsed >= self.mismatch_timeout_ms && self.mismatch_reported.insert(key) {
+                        out.push(ChangeEvent {
+                            timestamp: frame.timestamp.clone(),
+                            kind: EventKind::Anomaly,
+                            addr: g.poppet_addr_label.clone(),
+                            message: format!(
+                                "{} {}#箱 提升阀动作({})与限位({})持续不一致已超过 {}ms",
+                                short_name,
+                                ch.num,
+                                coil_state_label(ch.coil_state),
+                                limit_state_label(ch.limit_state),
+                                self.mismatch_timeout_ms
+                            ),
+                        });
+                    }
+                } else {
+                    self.mismatch_since.remove(&key);
+                    self.mismatch_reported.remove(&key);
+                }
+            }
+        }
+        self.mismatch_since.retain(|k, _| seen.contains(k));
+        self.mismatch_reported.retain(|k| seen.contains(k));
     }
 
     pub fn latest(&self) -> Option<&DecodedFrame> {
@@ -555,6 +613,76 @@ mod tests {
             .filter(|e| e.kind == EventKind::Pulse)
             .collect();
         assert_eq!(last_logs.len(), 2, "同拍位置 1 和 3 两个阀都要记喷吹");
+    }
+
+    #[test]
+    fn test_multi_group_timings_are_tracked_independently() {
+        let rows = vec![
+            vec!["箱体号A（1～2）".into(), "Int".into(), "40009".into(), "".into()],
+            vec!["脉冲阀A号（1～3）".into(), "Int".into(), "40015".into(), "".into()],
+            vec!["箱体号B（1～2）".into(), "Int".into(), "40011".into(), "".into()],
+            vec!["脉冲阀B号（1～3）".into(), "Int".into(), "40017".into(), "".into()],
+        ];
+        let mut tbl = parse_bms_matrix(&rows, "dual.xlsx".into()).unwrap();
+        tbl.set_group_enabled("index-a", true);
+        tbl.set_group_enabled("index-b", true);
+
+        let mut ring = HistoryRing::new(64, 64);
+        let mut regs = RegisterMap::new();
+        regs.insert(40009, 1);
+        regs.insert(40015, 1);
+        regs.insert(40011, 2);
+        regs.insert(40017, 1);
+        ring.push_frame(frame_at(&tbl, &regs, 1));
+
+        // 仅 B 路脉冲阀推进，A 路保持不变
+        sleep(Duration::from_millis(30));
+        regs.insert(40017, 2);
+        ring.push_frame(frame_at(&tbl, &regs, 2));
+
+        assert_eq!(ring.group_timings.len(), 2);
+        assert!(
+            ring.group_timings[0].pulse_interval_ms.is_none(),
+            "A 路未动作，不应被 B 路脉冲污染"
+        );
+        assert!(
+            ring.group_timings[1].pulse_interval_ms.is_some(),
+            "B 路应独立统计到脉冲间隔"
+        );
+    }
+
+    #[test]
+    fn test_action_limit_mismatch_respects_timeout_debounce() {
+        let rows = vec![
+            vec!["提升阀1得电".into(), "Bool".into(), "40020:0".into(), "".into()],
+            vec!["提升阀1失电".into(), "Bool".into(), "40021:0".into(), "".into()],
+            vec!["提升阀1开到位".into(), "Bool".into(), "40022:0".into(), "".into()],
+            vec!["提升阀1关到位".into(), "Bool".into(), "40023:0".into(), "".into()],
+        ];
+        let mut tbl = parse_bms_matrix(&rows, "dual_poppet.xlsx".into()).unwrap();
+        tbl.set_group_enabled("poppet", true);
+
+        let mut ring = HistoryRing::new(64, 64);
+        ring.mismatch_timeout_ms = 40;
+        let mut regs = RegisterMap::new();
+        regs.insert(40020, 1);
+        regs.insert(40021, 0);
+        regs.insert(40022, 1);
+        regs.insert(40023, 0);
+        ring.push_frame(frame_at(&tbl, &regs, 1));
+        assert!(
+            ring.logs.iter().all(|e| e.kind != EventKind::Anomaly),
+            "未超过宽限时间不应误报"
+        );
+
+        sleep(Duration::from_millis(50));
+        ring.push_frame(frame_at(&tbl, &regs, 2));
+        assert!(
+            ring.logs
+                .iter()
+                .any(|e| e.kind == EventKind::Anomaly && e.message.contains("持续不一致")),
+            "超过宽限时间应触发不一致告警"
+        );
     }
 }
 

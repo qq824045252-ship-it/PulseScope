@@ -4,7 +4,8 @@ use chrono::Local;
 
 use crate::model::{
     AnalogReading, BitBinding, BmsPointTable, ChamberSnapshot, ChamberSource, DecodedFrame,
-    GroupSnapshot, GroupSpec, PoppetState, PulseSource, RegisterDesc, RegisterMap, ValveSnapshot,
+    GroupSnapshot, GroupSpec, PoppetPolarity, PoppetState, PulseSource, RegisterDesc, RegisterMap,
+    ValveSnapshot,
 };
 
 pub fn read_bit(regs: &RegisterMap, binding: Option<&BitBinding>) -> bool {
@@ -98,7 +99,13 @@ pub fn decode_frame(
     let mut groups = Vec::new();
     if let Some(view) = table.views.get(view_idx).or_else(|| table.views.first()) {
         for spec in &view.groups {
-            groups.push(decode_group(spec, regs, &mut mark_reg, &mut anomalies));
+            groups.push(decode_group(
+                spec,
+                table.poppet_polarity,
+                regs,
+                &mut mark_reg,
+                &mut anomalies,
+            ));
         }
     }
 
@@ -118,6 +125,7 @@ pub fn decode_frame(
 
 fn decode_group(
     spec: &GroupSpec,
+    poppet_polarity: PoppetPolarity,
     regs: &RegisterMap,
     mark_reg: &mut impl FnMut(u16, &str, bool),
     anomalies: &mut Vec<String>,
@@ -248,7 +256,10 @@ fn decode_group(
                     cmd_up_ch = c;
                 }
 
-                let coil_state = eval_pair_state(c_on, c_off);
+                let coil_state = match poppet_polarity {
+                    PoppetPolarity::EnergizeToClose => eval_pair_state(c_on, c_off),
+                    PoppetPolarity::EnergizeToOpen => eval_pair_state(c_off, c_on),
+                };
                 if coil_state == PoppetState::Conflict {
                     coil_conflict = true;
                     anomalies.push(format!("{} {}#箱 得电与失电同时为1 (线圈冲突)", spec.name, c));
@@ -260,7 +271,14 @@ fn decode_group(
                     anomalies.push(format!("{} {}#箱 开到位与关到位同时为1 (限位冲突)", spec.name, c));
                 }
 
-                // 主状态：存在限位时优先取限位反馈，否则取线圈状态；任一冲突均上浮为 Conflict
+                // 动作信号（线圈）与状态信号（限位）独立判定，仅当两者均处于稳态且相反时标记不一致
+                let action_limit_mismatch = has_coil
+                    && has_limit
+                    && matches!(coil_state, PoppetState::Open | PoppetState::Closed)
+                    && matches!(limit_state, PoppetState::Open | PoppetState::Closed)
+                    && coil_state != limit_state;
+
+                // 主状态：冲突上浮；否则存在限位反馈时取限位，无时取动作线圈状态
                 let poppet_state = if coil_state == PoppetState::Conflict
                     || limit_state == PoppetState::Conflict
                 {
@@ -288,6 +306,7 @@ fn decode_group(
                     limit_state,
                     limit_open: l_open,
                     limit_close: l_close,
+                    action_limit_mismatch,
                     cmd_down: cd,
                     cmd_up: cu,
                     active_online: false,
@@ -382,6 +401,7 @@ fn decode_group(
                 has_cmd_up,
                 chambers,
                 active_ch_num: down_chambers.first().copied().unwrap_or(0),
+                active_ch_nums: down_chambers,
                 coil_on_ch: coil_on_chambers.first().copied().unwrap_or(0),
                 coil_off_all_high: coil_off_dropped.is_empty(),
                 coil_off_dropped_ch: coil_off_dropped.first().copied().unwrap_or(0),
@@ -405,15 +425,15 @@ fn decode_group(
                 mark_reg(b.addr, &format!("{} · 箱体(Bitmap)", spec.name), true);
             }
 
-            let mut active_ch_num = 0;
+            let mut active_ch_nums: Vec<u16> = Vec::new();
             let mut active_pulse_val = 0;
             let mut active_pulse_vals: Vec<u16> = Vec::new();
             let mut chambers = Vec::with_capacity(n as usize);
 
             for c in 1..=n {
                 let is_act = read_bit(regs, map.get(&c));
-                if is_act && active_ch_num == 0 {
-                    active_ch_num = c;
+                if is_act {
+                    active_ch_nums.push(c);
                 }
                 let valves = (1..=m)
                     .map(|v| {
@@ -446,12 +466,14 @@ fn decode_group(
                     limit_state: PoppetState::None,
                     limit_open: None,
                     limit_close: None,
+                    action_limit_mismatch: false,
                     cmd_down: None,
                     cmd_up: None,
                     active_online: is_act,
                     valves,
                 });
             }
+            let active_ch_num = active_ch_nums.first().copied().unwrap_or(0);
             // 共用脉冲阀（Bitmap / 序号）直接按实际信号取值，不依赖箱体是否在动作态
             if !matches!(spec.pulse_source, PulseSource::MatrixBitmap(_)) {
                 active_pulse_vals = shared_active_valves.clone();
@@ -472,6 +494,7 @@ fn decode_group(
                 has_cmd_up: false,
                 chambers,
                 active_ch_num,
+                active_ch_nums,
                 coil_on_ch: 0,
                 coil_off_all_high: true,
                 coil_off_dropped_ch: 0,
@@ -516,12 +539,18 @@ fn decode_group(
                     limit_state: PoppetState::None,
                     limit_open: None,
                     limit_close: None,
+                    action_limit_mismatch: false,
                     cmd_down: None,
                     cmd_up: None,
                     active_online: is_act,
                     valves,
                 });
             }
+            let active_ch_nums = if active_ch >= cb.base && active_ch <= n {
+                vec![active_ch]
+            } else {
+                vec![]
+            };
             // 序号脉冲阀（1-2-3-4-5 / 1-0-2-0...）直接按实际寄存器值取值，不依赖箱体号是否同时在动作
             if !matches!(spec.pulse_source, PulseSource::MatrixBitmap(_)) {
                 active_pulse_vals = shared_active_valves.clone();
@@ -542,6 +571,7 @@ fn decode_group(
                 has_cmd_up: false,
                 chambers,
                 active_ch_num: active_ch,
+                active_ch_nums,
                 coil_on_ch: 0,
                 coil_off_all_high: true,
                 coil_off_dropped_ch: 0,
@@ -670,6 +700,65 @@ mod tests {
         assert_eq!(g.active_pulse_val, 2);
         assert_eq!(g.active_pulse_vals, vec![2]);
         assert!(g.chambers[0].valves[1].firing);
+    }
+
+    #[test]
+    fn test_poppet_reverse_polarity_energize_to_open() {
+        let mut table = table_with_poppet_and_bitmap_pulse();
+        table.poppet_polarity = PoppetPolarity::EnergizeToOpen;
+        let mut regs = RegisterMap::new();
+        // 反向极性：得电(40020:0)=1、失电(40021:0)=0 => 打开(Open)
+        regs.insert(40020, 1);
+        regs.insert(40021, 0);
+        let g = decode_one(&table, &regs);
+        assert_eq!(g.chambers[0].coil_state, PoppetState::Open);
+        assert_eq!(g.active_ch_num, 0);
+
+        // 反向极性：得电(40020:0)=0、失电(40021:0)=1 => 关闭离线(Closed)
+        regs.insert(40020, 0);
+        regs.insert(40021, 1);
+        let g = decode_one(&table, &regs);
+        assert_eq!(g.chambers[0].coil_state, PoppetState::Closed);
+        assert_eq!(g.active_ch_num, 1);
+        assert_eq!(g.active_ch_nums, vec![1]);
+    }
+
+    #[test]
+    fn test_poppet_action_and_limit_mismatch_flagged() {
+        let rows = vec![
+            vec!["提升阀1得电".into(), "Bool".into(), "40020:0".into(), "".into()],
+            vec!["提升阀1失电".into(), "Bool".into(), "40021:0".into(), "".into()],
+            vec!["提升阀1开到位".into(), "Bool".into(), "40022:0".into(), "".into()],
+            vec!["提升阀1关到位".into(), "Bool".into(), "40023:0".into(), "".into()],
+        ];
+        let mut table = parse_bms_matrix(&rows, "dual.xlsx".into()).unwrap();
+        table.set_group_enabled("poppet", true);
+        let mut regs = RegisterMap::new();
+        // 动作：得电(Closed)，但限位仍为开到位(Open) => 两者独立保留并标记不一致
+        regs.insert(40020, 1);
+        regs.insert(40021, 0);
+        regs.insert(40022, 1);
+        regs.insert(40023, 0);
+        let g = decode_one(&table, &regs);
+        assert_eq!(g.chambers[0].coil_state, PoppetState::Closed);
+        assert_eq!(g.chambers[0].limit_state, PoppetState::Open);
+        assert!(g.chambers[0].action_limit_mismatch);
+    }
+
+    #[test]
+    fn test_online_bitmap_preserves_multiple_active_chambers() {
+        let rows = vec![
+            vec!["左岸箱体号 1".into(), "Bool".into(), "40032:0".into(), "".into()],
+            vec!["左岸箱体号 2".into(), "Bool".into(), "40032:1".into(), "".into()],
+            vec!["左岸箱体号 3".into(), "Bool".into(), "40032:2".into(), "".into()],
+        ];
+        let mut table = parse_bms_matrix(&rows, "left.xlsx".into()).unwrap();
+        table.set_group_enabled("left", true);
+        let mut regs = RegisterMap::new();
+        regs.insert(40032, 0b101); // 1# 与 3# 同时置位
+        let g = decode_one(&table, &regs);
+        assert_eq!(g.active_ch_num, 1);
+        assert_eq!(g.active_ch_nums, vec![1, 3]);
     }
 }
 

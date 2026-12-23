@@ -105,9 +105,20 @@ pub struct ViewSpec {
     pub groups: Vec<GroupSpec>,
 }
 
+/// 提升阀动作信号极性（不同厂家/气动阀存在得电关闭与得电打开两种接法）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PoppetPolarity {
+    /// 默认：得电 = 下压关闭离线，失电 = 抬升打开过滤
+    #[default]
+    EnergizeToClose,
+    /// 反向：得电 = 抬升打开过滤，失电 = 下压关闭离线
+    EnergizeToOpen,
+}
+
 /// 统一的点表结构：完全数据驱动
 #[derive(Debug, Clone, Default)]
 pub struct BmsPointTable {
+    pub poppet_polarity: PoppetPolarity,
     pub source_name: String,
     pub effective_rows: Vec<ParsedRowInfo>,
     pub analogs: Vec<AnalogChannel>,
@@ -199,6 +210,8 @@ pub struct ChamberSnapshot {
     pub limit_state: PoppetState,
     pub limit_open: Option<bool>,
     pub limit_close: Option<bool>,
+    /// 动作信号与状态信号（限位）同时存在且稳态不一致（供并列展示与超时告警）
+    pub action_limit_mismatch: bool,
     /// 动作命令独立信号（下压/上拉）
     pub cmd_down: Option<bool>,
     pub cmd_up: Option<bool>,
@@ -222,6 +235,8 @@ pub struct GroupSnapshot {
     pub has_cmd_up: bool,
     pub chambers: Vec<ChamberSnapshot>,
     pub active_ch_num: u16,
+    /// 当前采样拍全部处于动作/离线态的箱体号（Bitmap 可多箱同时置位，不再丢弃后续箱号）
+    pub active_ch_nums: Vec<u16>,
     /// 线圈对汇总
     pub coil_on_ch: u16,
     pub coil_off_all_high: bool,
