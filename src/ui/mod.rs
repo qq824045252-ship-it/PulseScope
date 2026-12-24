@@ -378,7 +378,6 @@ impl PulseScopeApp {
                             active,
                             frames,
                             duration_ms,
-                            bytes: _,
                             range_label,
                             path,
                         } => {

@@ -1,10 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::sync::OnceLock;
+#[cfg(test)]
 use std::time::Instant;
 
+#[cfg(test)]
 use chrono::Local;
 
-/// 进程内单调毫秒时钟（用于实时采样，不受系统 NTP 校时回跳影响）
+/// 进程内单调毫秒时钟（仅测试便捷封装使用；实时采集由 poller 显式传入 sample_ms）
+#[cfg(test)]
 pub fn monotonic_now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -72,12 +76,6 @@ pub fn probe_frame_at(
     }
 }
 
-/// 配置引导临时探测帧：尚未应用任何点表时，仅携带原始寄存器快照供向导第 2 步实时显示 DEC/HEX/Bit。
-pub fn probe_frame(regs: &RegisterMap, prev_regs: &RegisterMap, tick: u64) -> DecodedFrame {
-    let timestamp = Local::now().format("%H:%M:%S%.3f").to_string();
-    probe_frame_at(regs, prev_regs, tick, monotonic_now_ms(), timestamp)
-}
-
 /// 生成待机预览帧（导入点表后、连接 PLC 前即可直观看到解析出的箱体/阀门/寄存器结构）
 pub fn preview_frame(table: &BmsPointTable, view_idx: usize) -> Option<DecodedFrame> {
     if table.is_empty() || table.views.is_empty() {
@@ -90,7 +88,8 @@ pub fn preview_frame(table: &BmsPointTable, view_idx: usize) -> Option<DecodedFr
     Some(frame)
 }
 
-/// 完全按点表的 `ViewSpec` 与 `GroupSpec` 动态解码 Holding Register 帧（实时便捷封装）
+/// 完全按点表的 `ViewSpec` 与 `GroupSpec` 动态解码 Holding Register 帧（测试便捷封装）
+#[cfg(test)]
 pub fn decode_frame(
     table: &BmsPointTable,
     view_idx: usize,

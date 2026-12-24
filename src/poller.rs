@@ -55,7 +55,6 @@ pub enum PollerEvent {
         active: bool,
         frames: u64,
         duration_ms: u64,
-        bytes: u64,
         range_label: String,
         path: Option<PathBuf>,
     },
@@ -136,7 +135,6 @@ pub fn spawn_poller(
                                             active: false,
                                             frames: st.frames,
                                             duration_ms: st.duration_ms,
-                                            bytes: st.bytes,
                                             range_label: String::new(),
                                             path: Some(path),
                                         });
@@ -235,7 +233,6 @@ pub fn spawn_poller(
                                                 active: true,
                                                 frames: 0,
                                                 duration_ms: 0,
-                                                bytes: 0,
                                                 range_label: init_range,
                                                 path: Some(path.clone()),
                                             });
@@ -259,15 +256,15 @@ pub fn spawn_poller(
                                             active: false,
                                             frames: st.frames,
                                             duration_ms: st.duration_ms,
-                                            bytes: st.bytes,
                                             range_label: String::new(),
                                             path: Some(path.clone()),
                                         });
                                         let _ = ev_tx.send(PollerEvent::Status(format!(
-                                            "录制已停止: {} ({} 帧, {:.1}s)",
+                                            "录制已停止: {} ({} 帧, {:.1}s, {:.1} KB)",
                                             path.display(),
                                             st.frames,
-                                            st.duration_ms as f64 / 1000.0
+                                            st.duration_ms as f64 / 1000.0,
+                                            st.bytes as f64 / 1024.0
                                         )));
                                     }
                                 }
@@ -466,7 +463,6 @@ fn record_polled_regs(
                     active: true,
                     frames: st.frames,
                     duration_ms: st.duration_ms,
-                    bytes: st.bytes,
                     range_label: format_reg_range_label(regs),
                     path: Some(path.clone()),
                 });
@@ -479,7 +475,6 @@ fn record_polled_regs(
                 active: false,
                 frames: 0,
                 duration_ms: 0,
-                bytes: 0,
                 range_label: String::new(),
                 path: Some(p),
             });
