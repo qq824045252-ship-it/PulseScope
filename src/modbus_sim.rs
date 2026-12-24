@@ -16,6 +16,8 @@ struct SharedSimState {
     stop: AtomicBool,
     clients: AtomicUsize,
     requests: AtomicU64,
+    /// 客户端连入/断开时回调（用于唤醒 UI 重绘连接数，暂停回放时也能即时刷新）
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// 轻量级本地 Modbus TCP 模拟从站（纯标准库 TcpListener，零新增依赖）。
@@ -29,7 +31,17 @@ pub struct ModbusSimHandle {
 }
 
 impl ModbusSimHandle {
+    #[cfg(test)]
     pub fn start(bind_addr: &str, initial_regs: RegisterMap) -> Result<Self> {
+        Self::start_with_waker(bind_addr, initial_regs, None)
+    }
+
+    /// 启动模拟从站；可选 `waker` 在客户端连入/断开时回调，用于唤醒 UI 重绘连接数。
+    pub fn start_with_waker(
+        bind_addr: &str,
+        initial_regs: RegisterMap,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self> {
         let trimmed = bind_addr.trim();
         let listener = TcpListener::bind(trimmed)
             .with_context(|| format!("无法监听 Modbus TCP 模拟地址 {}", trimmed))?;
@@ -44,6 +56,7 @@ impl ModbusSimHandle {
             stop: AtomicBool::new(false),
             clients: AtomicUsize::new(0),
             requests: AtomicU64::new(0),
+            waker,
         });
 
         let thread_shared = Arc::clone(&shared);
@@ -128,6 +141,9 @@ struct ClientGuard {
 impl ClientGuard {
     fn new(shared: Arc<SharedSimState>) -> Self {
         shared.clients.fetch_add(1, Ordering::Relaxed);
+        if let Some(waker) = &shared.waker {
+            waker();
+        }
         Self { shared }
     }
 }
@@ -135,6 +151,9 @@ impl ClientGuard {
 impl Drop for ClientGuard {
     fn drop(&mut self) {
         self.shared.clients.fetch_sub(1, Ordering::Relaxed);
+        if let Some(waker) = &self.shared.waker {
+            waker();
+        }
     }
 }
 
@@ -328,6 +347,39 @@ mod tests {
         assert_eq!(ex_pdu, vec![0x81, 0x01]);
 
         drop(client);
+        sim.stop();
+    }
+
+    #[test]
+    fn test_modbus_sim_waker_notifies_on_client_connect_and_disconnect() {
+        use std::time::Instant;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            hits_c.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut sim =
+            ModbusSimHandle::start_with_waker("127.0.0.1:0", RegisterMap::new(), Some(waker))
+                .unwrap();
+        let addr = sim.local_addr();
+        let client = TcpStream::connect(addr).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hits.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(hits.load(Ordering::Relaxed) >= 1, "客户端连入应触发唤醒回调");
+
+        drop(client);
+        let before = hits.load(Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hits.load(Ordering::Relaxed) <= before && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            hits.load(Ordering::Relaxed) > before,
+            "客户端断开应触发唤醒回调"
+        );
         sim.stop();
     }
 }

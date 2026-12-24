@@ -596,6 +596,11 @@ fn estimate_step_ms(frames: &[DecodedFrame]) -> f64 {
     (diffs[diffs.len() / 2] as f64).clamp(50.0, 2000.0)
 }
 
+/// 相邻两帧采样间隔超过正常步长 3 倍（断线/暂停空档）时视为不连续，脉冲区段不得跨空档合并。
+fn is_discontinuous_sample_gap(prev_ms: u64, cur_ms: u64, fallback_step_ms: f64) -> bool {
+    cur_ms.saturating_sub(prev_ms) as f64 > fallback_step_ms * 3.0
+}
+
 pub(crate) fn parse_hms_ms(ts: &str) -> Option<i64> {
     let trimmed = ts.trim();
     let (hms, ms_part) = match trimmed.split_once('.') {
@@ -698,6 +703,15 @@ fn build_bus_label_overlay(
                 }
                 let start = idx;
                 while idx < frames.len() && vals_at(idx) == vals {
+                    if idx > start
+                        && is_discontinuous_sample_gap(
+                            frames[idx - 1].sample_ms,
+                            frames[idx].sample_ms,
+                            axis.fallback_step_ms,
+                        )
+                    {
+                        break;
+                    }
                     idx += 1;
                 }
                 let end = idx;
@@ -1792,6 +1806,15 @@ fn paint_tracks(
                         if cur != vals {
                             break;
                         }
+                        if idx > start
+                            && is_discontinuous_sample_gap(
+                                frames[idx - 1].sample_ms,
+                                frames[idx].sample_ms,
+                                axis.fallback_step_ms,
+                            )
+                        {
+                            break;
+                        }
                         idx += 1;
                     }
                     let end = idx;
@@ -1844,8 +1867,15 @@ fn paint_tracks(
                             ));
                         }
                     }
-                    // 与上一段首尾相接（中间无停顿拍）：在交界处画竖向虚线
-                    if prev_end == Some(start) {
+                    // 与上一段首尾相接（中间无停顿拍且采样时间连续）：在交界处画竖向虚线
+                    if prev_end == Some(start)
+                        && start > 0
+                        && !is_discontinuous_sample_gap(
+                            frames[start - 1].sample_ms,
+                            frames[start].sample_ms,
+                            axis.fallback_step_ms,
+                        )
+                    {
                         let dash = px(3.0);
                         let gap_dash = px(2.0);
                         let line_x = x;
@@ -1967,6 +1997,16 @@ fn paint_digital_track(
 #[cfg(test)]
 mod tests {
     use super::{pulse_band_height, pulse_band_top, pulse_stack_order};
+
+    #[test]
+    fn test_pulse_merge_breaks_across_sample_gap() {
+        use super::is_discontinuous_sample_gap;
+        // 200ms 正常步长：3 倍以内连续，超过（如断线 8 秒后重连）必须断开合并区段
+        assert!(!is_discontinuous_sample_gap(0, 200, 200.0));
+        assert!(!is_discontinuous_sample_gap(0, 600, 200.0));
+        assert!(is_discontinuous_sample_gap(0, 601, 200.0));
+        assert!(is_discontinuous_sample_gap(1_000, 9_000, 200.0));
+    }
 
     #[test]
     fn test_pulse_stack_order_puts_higher_valve_on_top() {

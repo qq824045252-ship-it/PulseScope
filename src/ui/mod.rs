@@ -258,6 +258,8 @@ pub struct PulseScopeApp {
     // 回放 Modbus TCP 模拟信号源（极简地址框 + 单开关）
     pub sim_bind_input: String,
     pub sim_server: Option<ModbusSimHandle>,
+    /// 模拟源客户端连入/断开唤醒通道（回放暂停时也能即时刷新顶栏连接数）
+    pub sim_wake_tx: mpsc::UnboundedSender<()>,
 }
 
 const BAUD_RATES: [u32; 6] = [4800, 9600, 19200, 38400, 57600, 115200];
@@ -318,6 +320,20 @@ impl PulseScopeApp {
             while pb_rx.recv().await.is_some() {
                 let ok = this.update(cx, |app, cx| {
                     app.tick_playback(cx);
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // 模拟源客户端连入/断开时唤醒 UI 重绘（暂停回放时也能即时刷新顶栏连接数，零轮询开销）
+        let (sim_wake_tx, mut sim_wake_rx) = mpsc::unbounded_channel::<()>();
+        cx.spawn(async move |this, cx| {
+            while sim_wake_rx.recv().await.is_some() {
+                let ok = this.update(cx, |_app, cx| {
+                    cx.notify();
                 });
                 if ok.is_err() {
                     break;
@@ -470,6 +486,7 @@ impl PulseScopeApp {
             seek_bar_x_w: Rc::new(Cell::new((0.0, 400.0))),
             sim_bind_input: "127.0.0.1:5201".to_string(),
             sim_server: None,
+            sim_wake_tx,
         };
         let _ = app.cmd_tx.send(PollerCmd::SetRawScan(Some((
             RAW_SCAN_START,
@@ -586,7 +603,7 @@ impl PulseScopeApp {
         match ev.keystroke.key.as_str() {
             "enter" => {
                 if field == EditField::WaveWindow {
-                    self.finish_wave_window_edit();
+                    self.finish_wave_window_edit(cx);
                 }
                 self.editing_field = None;
                 cx.notify();
@@ -594,7 +611,7 @@ impl PulseScopeApp {
             }
             "tab" => {
                 if field == EditField::WaveWindow {
-                    self.finish_wave_window_edit();
+                    self.finish_wave_window_edit(cx);
                     self.editing_field = None;
                     cx.notify();
                     return;
@@ -625,7 +642,7 @@ impl PulseScopeApp {
                     target.pop();
                 }
                 if field == EditField::WaveWindow {
-                    self.apply_wave_window_input();
+                    self.apply_wave_window_input(cx);
                 } else {
                     self.wizard_error = None;
                     if self.is_config_editor_active() {
@@ -678,7 +695,7 @@ impl PulseScopeApp {
                 }
             }
             if field == EditField::WaveWindow {
-                self.apply_wave_window_input();
+                self.apply_wave_window_input(cx);
             } else {
                 self.wizard_error = None;
                 if self.is_config_editor_active() {
@@ -1267,6 +1284,9 @@ impl PulseScopeApp {
         self.source = cfg.clone();
         self.conn_state = ConnState::Connecting;
         self.paused = false;
+        // 按当前轮询周期与坐标轴周期确保历史环容量足够（如 50ms 轮询 × 30s 需 616 帧）
+        self.history
+            .ensure_frame_capacity(self.frames_needed_for_period());
         if self.table.is_empty() {
             // 未应用点表时连接：清空上一次连接留下的波形，避免旧数据串显。
             self.history.clear_wave();
@@ -1329,8 +1349,9 @@ impl PulseScopeApp {
         cx.notify();
     }
 
-    /// 按输入框当前文本即时应用坐标轴周期（秒），并按需扩大历史采样环容量
-    pub fn apply_wave_window_input(&mut self) {
+    /// 按输入框当前文本即时应用坐标轴周期（秒），并按需扩大历史采样环容量；
+    /// 回放态下周期变化后立即按新周期重拉预热窗口，避免波形左半段空白。
+    pub fn apply_wave_window_input(&mut self, cx: &mut Context<Self>) {
         let Some(secs) = parse_wave_period_secs(&self.wave_window_input) else {
             return;
         };
@@ -1341,11 +1362,14 @@ impl PulseScopeApp {
         let needed = self.frames_needed_for_period();
         self.history.ensure_frame_capacity(needed);
         self.hover_sample = None;
+        if let Some(cur) = self.playback.as_ref().map(|p| p.cursor) {
+            self.playback_seek_commit(cur, cx);
+        }
     }
 
     /// 结束坐标轴周期编辑：非法/空输入回退到当前有效周期值
-    pub fn finish_wave_window_edit(&mut self) {
-        self.apply_wave_window_input();
+    pub fn finish_wave_window_edit(&mut self, cx: &mut Context<Self>) {
+        self.apply_wave_window_input(cx);
         self.wave_window_input = self.wave_period_secs.to_string();
     }
 
@@ -1471,7 +1495,11 @@ impl PulseScopeApp {
             return;
         }
         let regs = self.current_playback_regs();
-        match ModbusSimHandle::start(&bind, regs) {
+        let wake_tx = self.sim_wake_tx.clone();
+        let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+        match ModbusSimHandle::start_with_waker(&bind, regs, Some(waker)) {
             Ok(handle) => {
                 self.status_line = format!(
                     "已启动 Modbus TCP 模拟信号源: {}（外部设备可直连读 FC03）",
