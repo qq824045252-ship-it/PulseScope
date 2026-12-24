@@ -140,7 +140,11 @@ fn summarize_global_poppets(_table: &BmsPointTable, frame: &DecodedFrame) -> Vec
     pills
 }
 
-fn render_timing_strip(timing: &TimingStats, is_preview: bool) -> impl IntoElement {
+fn render_timing_strip(
+    timing: &TimingStats,
+    is_preview: bool,
+    has_offline: bool,
+) -> impl IntoElement {
     let (v_pulse, s_pulse) = if is_preview {
         ("--".to_string(), "连接后自动统计脉宽与间隔".to_string())
     } else {
@@ -155,7 +159,15 @@ fn render_timing_strip(timing: &TimingStats, is_preview: bool) -> impl IntoEleme
     };
 
     let (ch_badge, v_ch, s_ch) = if is_preview {
-        ("待机".to_string(), "--".to_string(), "下压喷吹到抬升复位耗时".to_string())
+        (
+            "待机".to_string(),
+            "--".to_string(),
+            if has_offline {
+                "下压喷吹到抬升复位耗时".to_string()
+            } else {
+                "单箱脉冲喷吹完成耗时".to_string()
+            },
+        )
     } else {
         let badge = timing
             .last_completed_chamber
@@ -245,7 +257,7 @@ fn render_timing_strip(timing: &TimingStats, is_preview: bool) -> impl IntoEleme
             .child(div().text_xs().text_color(rgb(0x64748b)).child(sub))
     };
 
-    div()
+    let mut strip = div()
         .flex()
         .flex_row()
         .flex_wrap()
@@ -261,26 +273,32 @@ fn render_timing_strip(timing: &TimingStats, is_preview: bool) -> impl IntoEleme
             rgb(0x38bdf8),
         ))
         .child(stat_card(
-            "单箱周期 (下压→抬升)",
+            if has_offline {
+                "单箱周期 (下压→抬升)"
+            } else {
+                "单箱清灰周期"
+            },
             ch_badge,
             v_ch,
             s_ch,
             rgb(0xa78bfa),
-        ))
-        .child(stat_card(
+        ));
+    if has_offline {
+        strip = strip.child(stat_card(
             "提升阀抬升间隔",
             lift_badge,
             v_lift,
             s_lift,
             rgb(0x34d399),
-        ))
-        .child(stat_card(
-            "全箱体轮询周期",
-            round_badge,
-            v_round,
-            s_round,
-            rgb(0xfbbf24),
-        ))
+        ));
+    }
+    strip.child(stat_card(
+        "全箱体轮询周期",
+        round_badge,
+        v_round,
+        s_round,
+        rgb(0xfbbf24),
+    ))
 }
 
 /// 点表已加载后引导卡片顶部的图标（列表勾选）
@@ -1058,13 +1076,14 @@ pub fn render_schematic(
 
     // 时序统计固定为面板底栏，不随分组列表滚动
     if !frame.groups.is_empty() {
+        let has_offline = frame.groups.iter().any(|g| g.is_offline);
         panel = panel.child(
             div()
                 .flex_shrink_0()
                 .pt_2()
                 .border_t_1()
                 .border_color(rgb(0x1e293b))
-                .child(render_timing_strip(timing, frame.is_preview)),
+                .child(render_timing_strip(timing, frame.is_preview, has_offline)),
         );
     }
 

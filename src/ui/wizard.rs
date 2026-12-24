@@ -34,10 +34,14 @@ pub(crate) fn format_live_probe(
         return (format!("R{} 未读到", addr), rgb(0xf59e0b));
     };
     if is_bit {
-        let b = bit.unwrap_or(0);
-        let val = (word >> b) & 1;
-        let color = if val == 1 { rgb(0x34d399) } else { rgb(0x94a3b8) };
-        (format!("R{}:{} = {} (0x{:04X})", addr, b, val, word), color)
+        if let Some(b) = bit {
+            let val = (word >> b) & 1;
+            let color = if val == 1 { rgb(0x34d399) } else { rgb(0x94a3b8) };
+            (format!("R{}:{} = {} (0x{:04X})", addr, b, val, word), color)
+        } else {
+            let color = if word > 0 { rgb(0x34d399) } else { rgb(0x94a3b8) };
+            (format!("R{} = {} (0x{:04X})", addr, word, word), color)
+        }
     } else {
         let color = if word > 0 { rgb(0x38bdf8) } else { rgb(0x94a3b8) };
         (format!("R{} = {} (0x{:04X})", addr, word, word), color)
@@ -90,7 +94,9 @@ fn render_wiz_input(
 fn render_step1(app: &PulseScopeApp, cx: &mut Context<PulseScopeApp>) -> Div {
     let profile = &app.wizard_profile;
     let lane_count = profile.lanes.len();
-    let uniform = profile.uniform_mode;
+    // 单路清灰不存在「全部路 / 逐路独立」之分，始终按统一模式呈现
+    let single_lane = lane_count <= 1;
+    let uniform = profile.uniform_mode || single_lane;
     let all_mode = profile
         .lanes
         .first()
@@ -305,12 +311,7 @@ fn render_step1(app: &PulseScopeApp, cx: &mut Context<PulseScopeApp>) -> Div {
                             },
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(l) = this.wizard_profile.lanes.get_mut(idx) {
-                                l.mode = CleaningMode::Offline;
-                                if l.pulse_addr.trim().is_empty() {
-                                    l.pulse_kind = PulseSignalKind::SharedBitmap;
-                                }
-                            }
+                            this.wizard_profile.set_lane_mode(idx, CleaningMode::Offline);
                             cx.notify();
                         })),
                     )
@@ -325,12 +326,7 @@ fn render_step1(app: &PulseScopeApp, cx: &mut Context<PulseScopeApp>) -> Div {
                             },
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(l) = this.wizard_profile.lanes.get_mut(idx) {
-                                l.mode = CleaningMode::Online;
-                                if l.pulse_addr.trim().is_empty() {
-                                    l.pulse_kind = PulseSignalKind::IntIndex;
-                                }
-                            }
+                            this.wizard_profile.set_lane_mode(idx, CleaningMode::Online);
                             cx.notify();
                         })),
                     ),
@@ -376,7 +372,7 @@ fn render_step1(app: &PulseScopeApp, cx: &mut Context<PulseScopeApp>) -> Div {
                         .text_color(rgb(0x94a3b8))
                         .child("2. 清灰方式（完全由人工确认，不依赖通用点表猜测）"),
                 )
-                .child(mode_scope),
+                .child(if single_lane { div().into_any_element() } else { mode_scope.into_any_element() }),
         );
 
     if uniform {
@@ -744,7 +740,12 @@ fn render_lane_type_card(
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(l) = this.wizard_profile.lanes.get_mut(lane_idx) {
+                                        if l.chamber_kind != ChamberSignalKind::IntIndex {
+                                            l.chamber_addr.clear();
+                                            l.chamber_overrides.clear();
+                                        }
                                         l.chamber_kind = ChamberSignalKind::IntIndex;
+                                        l.sanitize_addrs();
                                     }
                                     cx.notify();
                                 })),
@@ -761,7 +762,11 @@ fn render_lane_type_card(
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(l) = this.wizard_profile.lanes.get_mut(lane_idx) {
+                                        if l.chamber_kind != ChamberSignalKind::Bitmap {
+                                            l.chamber_addr.clear();
+                                        }
                                         l.chamber_kind = ChamberSignalKind::Bitmap;
+                                        l.sanitize_addrs();
                                     }
                                     cx.notify();
                                 })),
@@ -825,7 +830,11 @@ fn render_lane_type_card(
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(l) = this.wizard_profile.lanes.get_mut(lane_idx) {
+                                if l.pulse_kind == PulseSignalKind::IntIndex {
+                                    l.pulse_addr.clear();
+                                }
                                 l.pulse_kind = PulseSignalKind::SharedBitmap;
+                                l.sanitize_addrs();
                             }
                             cx.notify();
                         })),
@@ -842,7 +851,12 @@ fn render_lane_type_card(
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(l) = this.wizard_profile.lanes.get_mut(lane_idx) {
+                                if l.pulse_kind != PulseSignalKind::IntIndex {
+                                    l.pulse_addr.clear();
+                                    l.pulse_overrides.clear();
+                                }
                                 l.pulse_kind = PulseSignalKind::IntIndex;
+                                l.sanitize_addrs();
                             }
                             cx.notify();
                         })),
@@ -859,7 +873,11 @@ fn render_lane_type_card(
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(l) = this.wizard_profile.lanes.get_mut(lane_idx) {
+                                if l.pulse_kind == PulseSignalKind::IntIndex {
+                                    l.pulse_addr.clear();
+                                }
                                 l.pulse_kind = PulseSignalKind::MatrixBitmap;
+                                l.sanitize_addrs();
                             }
                             cx.notify();
                         })),

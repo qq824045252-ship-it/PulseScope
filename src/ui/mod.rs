@@ -20,7 +20,7 @@ use crate::model::{
     BmsPointTable, ConnState, DecodedFrame, LogFilter, SerialDataBits, SerialParity, SerialStopBits,
     SourceConfig,
 };
-use crate::poller::{PollerCmd, PollerEvent, list_serial_ports, spawn_poller};
+use crate::poller::{PollerCmd, PollerEvent, RAW_SCAN_DEFAULT_COUNT, RAW_SCAN_MAX_COUNT, RAW_SCAN_START, list_serial_ports, spawn_poller};
 use crate::wizard::{PointSlotKind, WizardProfile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,12 +172,20 @@ pub struct PulseScopeApp {
     // 右侧浮动诊断抽屉（默认收起）+ 流水自动滚底句柄 + 居中连接浮层
     pub show_drawer: bool,
     pub right_tab: RightTab,
+    /// 原始寄存器抽屉读取个数（起始固定 40001，默认 31 即 40001-40031，最大 301 即 40001-40301）
+    pub raw_scan_count: u16,
+    /// 原始寄存器抽屉显示模式：false=数值 (DEC/HEX)，true=Bool (16-bit 0..15)
+    pub raw_reg_bool_mode: bool,
+    /// 原始寄存器抽屉数据源：false=默认原始寄存器（40001 起），true=仅显示除尘器点位关联寄存器
+    pub raw_reg_show_table_only: bool,
     /// 点表抽屉内已展开逐点编辑的信号分组集合：(lane_idx, slot_kind)
     pub expanded_slots: BTreeSet<(usize, PointSlotKind)>,
     pub log_scroll_handle: ScrollHandle,
     pub show_conn_modal: bool,
     // 方案 B 三步紧凑引导配置弹窗状态与通用点表地址字典
     pub show_wizard_modal: bool,
+    /// 用户是否已通过配置引导或标准配置锁定架构（锁定后导入通用 .xlsx 只预填对应地址，绝不覆盖路数与在线/离线模式）
+    pub wizard_structure_locked: bool,
     pub wizard_step: usize,
     pub wizard_lane_idx: usize,
     pub wizard_profile: WizardProfile,
@@ -312,10 +320,14 @@ impl PulseScopeApp {
             wave_plot_x_w: Rc::new(Cell::new((0.0, 900.0, 300.0))),
             show_drawer: false,
             right_tab: RightTab::Registers,
+            raw_scan_count: RAW_SCAN_DEFAULT_COUNT,
+            raw_reg_bool_mode: false,
+            raw_reg_show_table_only: false,
             expanded_slots: BTreeSet::new(),
             log_scroll_handle: ScrollHandle::new(),
             show_conn_modal: false,
             show_wizard_modal: false,
+            wizard_structure_locked: false,
             wizard_step: 0,
             wizard_lane_idx: 0,
             wizard_profile: WizardProfile::default_single(),
@@ -340,6 +352,10 @@ impl PulseScopeApp {
             history: HistoryRing::new(300, 160),
             cmd_tx,
         };
+        let _ = app.cmd_tx.send(PollerCmd::SetRawScan(Some((
+            RAW_SCAN_START,
+            app.raw_scan_count,
+        ))));
         app.apply_debug_entry(debug_entry, cx);
         app
     }
@@ -507,7 +523,7 @@ impl PulseScopeApp {
                     | EditField::WizChamberAddr(_)
                     | EditField::WizPulseAddr(_)
                     | EditField::WizPointAddr(_, _, _)
-                    | EditField::WizAnalogAddr(_) => c.is_ascii_digit() || c == ':' || c == '.',
+                    | EditField::WizAnalogAddr(_) => c.is_ascii_digit(),
                     EditField::WizLaneName(_) | EditField::WizAnalogName(_) => !c.is_control(),
                 };
                 if allowed {
@@ -703,9 +719,11 @@ impl PulseScopeApp {
 
     /// 打开 2 步结构定型引导并定位到指定步骤。
     pub fn open_wizard_at_step(&mut self, step: usize, cx: &mut Context<Self>) {
-        if let Some(profile) = WizardProfile::from_point_table(&self.table) {
-            self.wizard_profile = profile;
-            self.wizard_lane_idx = 0;
+        if !self.wizard_structure_locked {
+            if let Some(profile) = WizardProfile::from_point_table(&self.table) {
+                self.wizard_profile = profile;
+                self.wizard_lane_idx = 0;
+            }
         }
         self.wizard_step = step.min(1);
         self.show_wizard_modal = true;
@@ -725,18 +743,41 @@ impl PulseScopeApp {
             cx.notify();
             return;
         }
-        for lane in &mut self.wizard_profile.lanes {
-            lane.prune_overrides();
+        for (idx, lane) in self.wizard_profile.lanes.iter_mut().enumerate() {
+            lane.sanitize_for_locked_structure(idx);
         }
+        self.wizard_structure_locked = true;
         self.show_wizard_modal = false;
         self.wizard_error = None;
         self.show_drawer = true;
         self.right_tab = RightTab::PointTable;
         self.wizard_lane_idx = 0;
-        self.status_line = format!(
-            "已完成 {} 路架构定型：请在右侧「点表」中填写寄存器号，点击「应用生效」或另存为标准配置",
-            self.wizard_profile.lanes.len()
-        );
+
+        // 架构定型完成后立即切换主界面：地址已齐则直接应用生效，地址未齐则清空旧运行点表
+        // （主界面将按已定型结构即时预览，彻底清除旧模板残留的提升阀/多余分组）。
+        let dict_ref = self.point_dict.as_ref();
+        if let Ok((next_table, timeout_ms)) = self.wizard_profile.to_point_table(dict_ref) {
+            self.history.mismatch_timeout_ms = timeout_ms;
+            let status = format!(
+                "已完成 {} 路架构定型并自动生效（可在右侧「点表」继续修改寄存器号或另存为标准配置）",
+                self.wizard_profile.lanes.len()
+            );
+            let wire = next_table.clone();
+            self.apply_table_local(next_table, status);
+            self.probe_frame = None;
+            self.ai_bridge
+                .update(&self.source, self.conn_state, &self.table, &self.history);
+            let _ = self.cmd_tx.send(PollerCmd::SetTable(wire));
+        } else {
+            let status = format!(
+                "已完成 {} 路架构定型：请在右侧「点表」填写寄存器号（或导入通用表自动预填对应地址），再点击「应用生效」",
+                self.wizard_profile.lanes.len()
+            );
+            self.apply_table_local(BmsPointTable::default(), status);
+            self.ai_bridge
+                .update(&self.source, self.conn_state, &self.table, &self.history);
+            let _ = self.cmd_tx.send(PollerCmd::SetTable(BmsPointTable::default()));
+        }
         self.sync_wizard_probe(cx);
         cx.notify();
     }
@@ -858,6 +899,7 @@ impl PulseScopeApp {
                 );
                 let wire = next_table.clone();
                 self.apply_table_local(next_table, status);
+                self.wizard_structure_locked = true;
                 self.show_wizard_modal = false;
                 self.wizard_error = None;
                 self.probe_frame = None;
@@ -939,6 +981,7 @@ impl PulseScopeApp {
             {
                 Ok(profile) => {
                     self.wizard_profile = profile;
+                    self.wizard_structure_locked = true;
                     self.wizard_lane_idx = 0;
                     self.editing_field = None;
                     self.wizard_error = None;
@@ -964,7 +1007,38 @@ impl PulseScopeApp {
             .pick_file()
         {
             match load_bms_excel(&path) {
-                Ok(next_table) => self.apply_table(next_table, cx),
+                Ok(next_table) => {
+                    if self.wizard_structure_locked {
+                        // 架构已由配置引导定型：通用点表仅作为地址字典预填当前在线/离线结构，
+                        // 绝不把模板里的提升阀或多余分组覆盖回当前配置！
+                        let src_name = next_table.source_name.clone();
+                        self.wizard_profile.prefill_from_dictionary(&next_table);
+                        self.point_dict = Some(next_table);
+                        self.wizard_error = None;
+                        self.show_drawer = true;
+                        self.right_tab = RightTab::PointTable;
+                        if self
+                            .wizard_profile
+                            .to_point_table(self.point_dict.as_ref())
+                            .is_ok()
+                        {
+                            self.apply_wizard_profile(cx);
+                            self.status_line = format!(
+                                "已按已定型架构从「{}」预填地址并生效（保持当前在线/离线模式不变）",
+                                src_name
+                            );
+                        } else {
+                            self.status_line = format!(
+                                "已按已定型架构从「{}」预填可用地址，补全空缺寄存器号后点击「应用生效」",
+                                src_name
+                            );
+                            self.sync_wizard_probe(cx);
+                        }
+                        cx.notify();
+                    } else {
+                        self.apply_table(next_table, cx);
+                    }
+                }
                 Err(err) => {
                     self.status_line = format!("Excel 导入失败: {}", err);
                     cx.notify();
@@ -1186,10 +1260,20 @@ impl PulseScopeApp {
         cx.notify();
     }
 
+    pub fn set_raw_scan_count(&mut self, count: u16, cx: &mut Context<Self>) {
+        let clamped = count.clamp(1, RAW_SCAN_MAX_COUNT);
+        self.raw_scan_count = clamped;
+        let _ = self
+            .cmd_tx
+            .send(PollerCmd::SetRawScan(Some((RAW_SCAN_START, clamped))));
+        cx.notify();
+    }
+
     pub fn adjust_word(&mut self, addr: u16, delta: i32, cx: &mut Context<Self>) {
         let cur = self
             .history
             .latest()
+            .or(self.probe_frame.as_ref())
             .and_then(|f| f.registers.get(&addr).copied())
             .unwrap_or(0) as i32;
         let next = (cur + delta).clamp(0, 65535) as u16;
@@ -1553,14 +1637,17 @@ impl PulseScopeApp {
 impl Render for PulseScopeApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_active = self.source.is_connected_target();
-        let active_frame = if self.table.is_empty() && !is_active {
+        let preview_table = (self.table.is_empty() && self.wizard_structure_locked)
+            .then(|| self.wizard_profile.to_preview_point_table());
+        let render_table = preview_table.as_ref().unwrap_or(&self.table);
+        let active_frame = if self.table.is_empty() && !is_active && preview_table.is_none() {
             // 未连接且未配置点表：不展示任何历史残留帧，回到「先连接设备」引导页。
             None
         } else {
             self.history
                 .latest()
                 .cloned()
-                .or_else(|| preview_frame(&self.table, self.view_idx))
+                .or_else(|| preview_frame(render_table, self.view_idx))
         };
 
         let (badge_bg, badge_border, badge_fg, badge_text) = match self.conn_state {
@@ -1747,7 +1834,7 @@ impl Render for PulseScopeApp {
             .overflow_hidden()
             .child(schematic::render_schematic(
                 active_frame.as_ref(),
-                &self.table,
+                render_table,
                 &self.history,
                 &self.status_line,
                 is_active,
@@ -1755,7 +1842,7 @@ impl Render for PulseScopeApp {
             ))
             .child(waveform::render_waveform(
                 &self.history,
-                &self.table,
+                render_table,
                 active_frame.as_ref(),
                 self.wave_window,
                 self.editing_field == Some(EditField::WaveWindow),

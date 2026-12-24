@@ -13,6 +13,13 @@ use crate::model::{
     SerialStopBits, SourceConfig,
 };
 
+/// 原始寄存器抽屉默认起始地址（40001-based Holding Register）
+pub const RAW_SCAN_START: u16 = 40001;
+/// 原始寄存器抽屉默认读取个数：40001..=40031（共 31 个，覆盖 40001-40031）
+pub const RAW_SCAN_DEFAULT_COUNT: u16 = 31;
+/// 原始寄存器抽屉最大支持读取个数：40001..=40301（共 301 个）
+pub const RAW_SCAN_MAX_COUNT: u16 = 301;
+
 #[derive(Debug)]
 pub enum PollerCmd {
     Connect(SourceConfig),
@@ -23,6 +30,9 @@ pub enum PollerCmd {
     /// 配置引导临时只读探测地址集（40001-based）：与已应用点表合并读取，
     /// 关闭引导时传空集清空；不改变已应用点表与解码视图。
     SetProbeAddrs(Vec<u16>),
+    /// 原始寄存器连续读取范围 `(start_addr, count)`（如 `(40001, 31)` 表示 40001..=40031，最大 301 词）。
+    /// 与已应用点表合并读取，单段失败不影响主点表轮询；传 `None` 关闭原始扫描。
+    SetRawScan(Option<(u16, u16)>),
     SetViewIdx(usize),
     SetPaused(bool),
     SetAllowLiveWrite(bool),
@@ -75,6 +85,8 @@ pub fn spawn_poller(
                 let mut live_ctx: Option<tokio_modbus::client::Context> = None;
                 // 配置引导临时探测地址集（40001-based），与已应用点表合并读取
                 let mut probe_addrs: BTreeSet<u16> = BTreeSet::new();
+                // 原始寄存器抽屉连续读取范围（默认 None，由 UI 启动后按需开启 40001..=40031）
+                let mut raw_scan: Option<(u16, u16)> = None;
 
                 loop {
                     let poll_ms = match &source {
@@ -126,6 +138,14 @@ pub fn spawn_poller(
                                 PollerCmd::SetProbeAddrs(addrs) => {
                                     probe_addrs = addrs.into_iter().filter(|a| *a >= 40001).collect();
                                 }
+                                PollerCmd::SetRawScan(spec) => {
+                                    raw_scan = spec.map(|(start, count)| {
+                                        (
+                                            start.max(RAW_SCAN_START),
+                                            count.clamp(1, RAW_SCAN_MAX_COUNT),
+                                        )
+                                    });
+                                }
                                 PollerCmd::SetViewIdx(idx) => {
                                     view_idx = idx;
                                     if !regs.is_empty() && !table.is_empty() {
@@ -168,7 +188,8 @@ pub fn spawn_poller(
                             // 配置引导打开时即使无点表也会按临时探测地址读取并输出探测帧。
                             let has_table = !table.is_empty();
                             let has_probe = !probe_addrs.is_empty();
-                            let has_any_read = has_table || has_probe;
+                            let has_raw_scan = raw_scan.is_some();
+                            let has_any_read = has_table || has_probe || has_raw_scan;
 
                             match &source {
                                 SourceConfig::Disconnected => continue,
@@ -208,7 +229,7 @@ pub fn spawn_poller(
                                         continue;
                                     }
                                     if let Some(ctx) = live_ctx.as_mut() {
-                                        match poll_ranges(ctx, &table, &probe_addrs, *timeout_ms).await {
+                                        match poll_ranges(ctx, &table, &probe_addrs, raw_scan, *timeout_ms).await {
                                             Ok(map) => {
                                                 tick += 1;
                                                 prev_regs = regs.clone();
@@ -276,7 +297,7 @@ pub fn spawn_poller(
                                         continue;
                                     }
                                     if let Some(ctx) = live_ctx.as_mut() {
-                                        match poll_ranges(ctx, &table, &probe_addrs, *timeout_ms).await {
+                                        match poll_ranges(ctx, &table, &probe_addrs, raw_scan, *timeout_ms).await {
                                             Ok(map) => {
                                                 tick += 1;
                                                 prev_regs = regs.clone();
@@ -396,6 +417,7 @@ async fn poll_ranges(
     ctx: &mut tokio_modbus::client::Context,
     table: &BmsPointTable,
     probe_addrs: &BTreeSet<u16>,
+    raw_scan: Option<(u16, u16)>,
     timeout_ms: u64,
 ) -> Result<RegisterMap> {
     let table_addrs = table.all_addresses();
@@ -414,12 +436,23 @@ async fn poll_ranges(
             map.insert(r.start_addr + i as u16, w);
         }
     }
-    // 2) 配置引导临时探测地址：仅读尚未覆盖的地址，单段失败不影响主轮询
-    let extra: BTreeSet<u16> = probe_addrs
+    // 2) 配置引导临时探测地址 + 原始寄存器抽屉连续段：仅读尚未覆盖的地址，单段失败不影响主轮询
+    let mut extra: BTreeSet<u16> = probe_addrs
         .iter()
         .copied()
         .filter(|a| *a >= 40001 && !table_addrs.contains(a))
         .collect();
+    if let Some((start, count)) = raw_scan {
+        let s = start.max(RAW_SCAN_START);
+        let c = count.clamp(1, RAW_SCAN_MAX_COUNT);
+        for offset in 0..c {
+            if let Some(addr) = s.checked_add(offset) {
+                if !table_addrs.contains(&addr) {
+                    extra.insert(addr);
+                }
+            }
+        }
+    }
     for r in crate::model::coalesce_addr_set(extra, 8, 120) {
         let res = tokio::time::timeout(
             Duration::from_millis(timeout_ms.max(200)),
@@ -654,6 +687,69 @@ mod tests {
             }
         }
         assert!(cleared, "关闭向导后应停止读取临时探测地址");
+
+        let _ = cmd_tx.send(PollerCmd::Disconnect);
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn test_raw_scan_reads_default_31_and_max_301_across_fc03_chunks() {
+        // 构造 310 个寄存器：40001=101, 40031=131, 40301=401
+        let mut regs = vec![0u16; 310];
+        regs[0] = 101;
+        regs[30] = 131;
+        regs[300] = 401;
+        let (port, stop) = spawn_mock_modbus_slave(regs);
+
+        let (cmd_tx, mut ev_rx) = spawn_poller(BmsPointTable::default());
+        let _ = cmd_tx.send(PollerCmd::SetRawScan(Some((
+            RAW_SCAN_START,
+            RAW_SCAN_DEFAULT_COUNT,
+        ))));
+        let _ = cmd_tx.send(PollerCmd::Connect(SourceConfig::ModbusTcp {
+            host: "127.0.0.1".into(),
+            port,
+            slave_id: 1,
+            poll_ms: 60,
+            timeout_ms: 600,
+        }));
+
+        // 1) 默认 40001..=40031
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut f1 = None;
+        while std::time::Instant::now() < deadline {
+            match ev_rx.try_recv() {
+                Ok(PollerEvent::Frame(f)) if f.registers.get(&40001) == Some(&101) => {
+                    f1 = Some(f);
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        let f1 = f1.expect("开启原始寄存器扫描后应读到 40001..=40031");
+        assert_eq!(f1.registers.get(&40001), Some(&101));
+        assert_eq!(f1.registers.get(&40031), Some(&131));
+        assert!(!f1.registers.contains_key(&40301));
+
+        // 2) 切到最大 40001..=40301（301 个寄存器，自动按 <=120 词分段读取）
+        let _ = cmd_tx.send(PollerCmd::SetRawScan(Some((
+            RAW_SCAN_START,
+            RAW_SCAN_MAX_COUNT,
+        ))));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut f2 = None;
+        while std::time::Instant::now() < deadline {
+            match ev_rx.try_recv() {
+                Ok(PollerEvent::Frame(f)) if f.registers.get(&40301) == Some(&401) => {
+                    f2 = Some(f);
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        let f2 = f2.expect("切到 40001..=40301 后应分段读到 40301");
+        assert_eq!(f2.registers.get(&40001), Some(&101));
+        assert_eq!(f2.registers.get(&40301), Some(&401));
 
         let _ = cmd_tx.send(PollerCmd::Disconnect);
         stop.store(true, Ordering::Relaxed);

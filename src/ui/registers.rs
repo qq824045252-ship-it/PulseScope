@@ -2,6 +2,7 @@ use gpui_kit::base::StyledExt;
 use gpui_kit::*;
 
 use crate::model::{DecodedFrame, EventKind, LogFilter, PoppetPolarity};
+use crate::poller::RAW_SCAN_START;
 use crate::ui::wizard::format_live_probe;
 use crate::ui::{
     BtnStyle, EditField, ICON_EXPORT_SVG, ICON_IMPORT_SVG, PulseScopeApp, RightTab, dark_btn,
@@ -172,132 +173,7 @@ pub fn render_right_drawer(
         );
 
     let body = match active_tab {
-        RightTab::Registers => {
-            let mut reg_list = div()
-                .id("reg-list-scroll")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .gap_2()
-                .pt_2()
-                .overflow_y_scroll();
-
-            if let Some(frame) = frame {
-                for desc in &frame.reg_descs {
-                    let word = frame.registers.get(&desc.addr).copied().unwrap_or(0);
-                    let addr = desc.addr;
-
-                    let mut row = div()
-                        .flex()
-                        .flex_col()
-                        .flex_shrink_0()
-                        .p_2()
-                        .rounded_md()
-                        .bg(rgb(0x0b0f17))
-                        .border_1()
-                        .border_color(rgb(0x1f2937))
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .justify_between()
-                                .items_center()
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .text_color(rgb(0xfbbf24))
-                                        .font_semibold()
-                                        .child(format!("{}  {}", desc.addr, desc.label)),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(div().text_color(rgb(0x38bdf8)).child(
-                                            if frame.is_preview {
-                                                "--".to_string()
-                                            } else {
-                                                format!("{} | 0x{:04X}", word, word)
-                                            },
-                                        ))
-                                        .child(
-                                            div()
-                                                .id(("dec-minus", addr as usize))
-                                                .px_1p5()
-                                                .rounded_sm()
-                                                .bg(rgb(0x1e293b))
-                                                .border_1()
-                                                .border_color(rgb(0x334155))
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(rgb(0x334155)))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.adjust_word(addr, -1, cx);
-                                                }))
-                                                .child("-"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("dec-plus", addr as usize))
-                                                .px_1p5()
-                                                .rounded_sm()
-                                                .bg(rgb(0x1e293b))
-                                                .border_1()
-                                                .border_color(rgb(0x334155))
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(rgb(0x334155)))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.adjust_word(addr, 1, cx);
-                                                }))
-                                                .child("+"),
-                                        ),
-                                ),
-                        );
-
-                    if desc.is_bitmap {
-                        let mut bits = div().flex().flex_row().flex_wrap().items_start().gap_1();
-                        for idx in 0..16u8 {
-                            let bit_pos = idx;
-                            let is_on = !frame.is_preview && ((word >> bit_pos) & 1) == 1;
-                            bits = bits.child(
-                                div()
-                                    .id(("bit", ((addr as usize) << 4) | (bit_pos as usize)))
-                                    .w(px(36.0))
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .text_center()
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .bg(if is_on { rgb(0x0284c7) } else { rgb(0x111827) })
-                                    .border_1()
-                                    .border_color(if is_on { rgb(0x38bdf8) } else { rgb(0x1f2937) })
-                                    .text_color(if is_on { rgb(0xf8fafc) } else { rgb(0x64748b) })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.flip_bit(addr, bit_pos, cx);
-                                    }))
-                                    .child(format!("{}:{}", bit_pos, if is_on { 1 } else { 0 })),
-                            );
-                        }
-                        row = row.child(bits);
-                    }
-                    reg_list = reg_list.child(row);
-                }
-            } else {
-                reg_list = reg_list.child(
-                    div()
-                        .p_3()
-                        .rounded_md()
-                        .bg(rgb(0x0b0f17))
-                        .text_xs()
-                        .text_color(rgb(0x64748b))
-                        .child("导入点表或完成「配置引导」后，这里显示当前视图关联的 Holding Register 原始值与 16-bit 展开。"),
-                );
-            }
-            reg_list.into_any_element()
-        }
+        RightTab::Registers => render_raw_registers_tab(app, frame, probe_frame, cx).into_any_element(),
         RightTab::Logs => {
             let mut log_list = div()
                 .id("log-list-scroll")
@@ -343,7 +219,7 @@ pub fn render_right_drawer(
                         .bg(rgb(0x0b0f17))
                         .text_xs()
                         .text_color(rgb(0x64748b))
-                        .child("暂无过程变化记录。联机后，每次提升阀开/关到位切换、脉冲阀喷吹及异常将从上往下自动追加。"),
+                        .child("暂无过程变化记录。联机后，每次箱体/阀门状态切换、脉冲阀喷吹及异常将从上往下自动追加。"),
                 );
             }
             log_list.into_any_element()
@@ -595,7 +471,7 @@ fn render_unified_point_table(
                     "提升阀得电",
                     "箱",
                     n_ch,
-                    "40020:0",
+                    "待填",
                     EditField::WizPoppetOnAddr(lane_idx),
                     frame,
                     cx,
@@ -609,7 +485,7 @@ fn render_unified_point_table(
                         "提升阀失电",
                         "箱",
                         n_ch,
-                        "40024:0",
+                        "待填",
                         EditField::WizPoppetOffAddr(lane_idx),
                         frame,
                         cx,
@@ -624,7 +500,7 @@ fn render_unified_point_table(
                         "开到位限位",
                         "箱",
                         n_ch,
-                        "40025:0",
+                        "待填",
                         EditField::WizPoppetOpenAddr(lane_idx),
                         frame,
                         cx,
@@ -639,7 +515,7 @@ fn render_unified_point_table(
                         "关到位限位",
                         "箱",
                         n_ch,
-                        "40026:0",
+                        "待填",
                         EditField::WizPoppetCloseAddr(lane_idx),
                         frame,
                         cx,
@@ -676,7 +552,7 @@ fn render_unified_point_table(
                         app,
                         "箱体号 Int",
                         ("pt-ch-addr", lane_idx),
-                        "40009",
+                        "待填",
                         EditField::WizChamberAddr(lane_idx),
                         &lane.chamber_addr,
                         frame,
@@ -692,7 +568,7 @@ fn render_unified_point_table(
                         "箱体号 Bool",
                         "箱",
                         n_ch,
-                        "40032:0",
+                        "待填",
                         EditField::WizChamberAddr(lane_idx),
                         frame,
                         cx,
@@ -708,7 +584,7 @@ fn render_unified_point_table(
                     app,
                     "脉冲阀 Int",
                     ("pt-pulse-addr", lane_idx),
-                    "40015",
+                    "待填",
                     EditField::WizPulseAddr(lane_idx),
                     &lane.pulse_addr,
                     frame,
@@ -724,7 +600,7 @@ fn render_unified_point_table(
                     "脉冲阀 Bool",
                     "阀",
                     n_vl,
-                    "40028:0",
+                    "待填",
                     EditField::WizPulseAddr(lane_idx),
                     frame,
                     cx,
@@ -735,7 +611,7 @@ fn render_unified_point_table(
                     app,
                     "脉冲矩阵起址",
                     ("pt-pulse-addr", lane_idx),
-                    "40040:0",
+                    "待填",
                     EditField::WizPulseAddr(lane_idx),
                     &lane.pulse_addr,
                     frame,
@@ -824,7 +700,7 @@ fn render_unified_point_table(
                 .child(drawer_input(
                     app,
                     ("pt-ana-addr", idx),
-                    "40001",
+                    "待填",
                     EditField::WizAnalogAddr(idx),
                     72.0,
                     cx,
@@ -856,6 +732,43 @@ fn render_unified_point_table(
 
     // 4. 当前已生效点表的运行态摘要与分组勾选（有生效点表时展示）
     if !table.is_empty() {
+        let draft_all_online = !profile.lanes.is_empty()
+            && profile.lanes.iter().all(|l| l.mode == CleaningMode::Online);
+        let table_has_poppet = table.group_options.iter().any(|o| {
+            matches!(
+                o.group.chamber_source,
+                crate::model::ChamberSource::PoppetBitmap { .. }
+            )
+        });
+        if draft_all_online && table_has_poppet {
+            scroll = scroll.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0x0b0f17))
+                    .border_1()
+                    .border_color(rgb(0x1e293b))
+                    .gap_1()
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(rgb(0x94a3b8))
+                            .child(format!(
+                                "当前运行旧点表: {} ({} 点)",
+                                table.source_name,
+                                table.effective_rows.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(0x38bdf8))
+                            .child("填好上方在线寄存器号后点击底部「应用生效」即可切换"),
+                    ),
+            );
+        } else {
         let ranges = table.coalesce_read_ranges(8, 120);
         let range_text = if ranges.is_empty() {
             "无".to_string()
@@ -955,6 +868,7 @@ fn render_unified_point_table(
             }
         }
         scroll = scroll.child(runtime_card);
+        }
     }
 
     let mut wrapper = div()
@@ -1349,4 +1263,402 @@ fn drawer_input(
             cx.notify();
         }))
         .child(display)
+}
+
+/// 原始寄存器抽屉：默认连续读取 40001-40031（可选扩展至 40001-40301），支持「数值 / Bool」切换，
+/// 并提供可选「除尘器点位」视图以免原功能丢失。
+fn render_raw_registers_tab(
+    app: &PulseScopeApp,
+    frame: Option<&DecodedFrame>,
+    probe_frame: Option<&DecodedFrame>,
+    cx: &mut Context<PulseScopeApp>,
+) -> impl IntoElement {
+    let live_frame = probe_frame.filter(|f| !f.is_preview);
+    let count = app.raw_scan_count.clamp(1, crate::poller::RAW_SCAN_MAX_COUNT);
+    let end_addr = RAW_SCAN_START.saturating_add(count.saturating_sub(1));
+    let bool_mode = app.raw_reg_bool_mode;
+    let table_only = app.raw_reg_show_table_only;
+
+    // 顶部控制条：数据源（原始寄存器 / 除尘器点位）+ 显示模式（数值 / Bool）
+    let mut toolbar = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap_1p5()
+        .pt_2()
+        .pb_1p5()
+        .border_b_1()
+        .border_color(rgb(0x1e293b))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            dark_btn(
+                                "raw-src-all",
+                                "原始寄存器",
+                                if !table_only {
+                                    BtnStyle::Primary
+                                } else {
+                                    BtnStyle::Normal
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.raw_reg_show_table_only = false;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            dark_btn(
+                                "raw-src-table",
+                                "除尘器点位",
+                                if table_only {
+                                    BtnStyle::Primary
+                                } else {
+                                    BtnStyle::Ghost
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.raw_reg_show_table_only = true;
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            dark_btn(
+                                "raw-fmt-num",
+                                "数值",
+                                if !bool_mode {
+                                    BtnStyle::Success
+                                } else {
+                                    BtnStyle::Normal
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.raw_reg_bool_mode = false;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            dark_btn(
+                                "raw-fmt-bool",
+                                "Bool",
+                                if bool_mode {
+                                    BtnStyle::Success
+                                } else {
+                                    BtnStyle::Normal
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.raw_reg_bool_mode = true;
+                                cx.notify();
+                            })),
+                        ),
+                ),
+        );
+
+    if !table_only {
+        let mut range_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(div().text_xs().text_color(rgb(0x94a3b8)).child("范围:"));
+        for (preset_cnt, label) in [
+            (31u16, "40001-40031"),
+            (61u16, "..40061"),
+            (101u16, "..40101"),
+            (201u16, "..40201"),
+            (301u16, "..40301"),
+        ] {
+            range_row = range_row.child(
+                dark_btn(
+                    ("raw-rng", preset_cnt as usize),
+                    label,
+                    if count == preset_cnt {
+                        BtnStyle::Primary
+                    } else {
+                        BtnStyle::Ghost
+                    },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_raw_scan_count(preset_cnt, cx);
+                })),
+            );
+        }
+        toolbar = toolbar.child(range_row);
+    }
+
+    let mut reg_list = div()
+        .id("reg-list-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .gap_1p5()
+        .pt_2()
+        .overflow_y_scroll();
+
+    if !table_only {
+        if live_frame.is_none() {
+            reg_list = reg_list.child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0x0b1221))
+                    .border_1()
+                    .border_color(rgb(0x1e2d4a))
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child(format!(
+                        "尚未连接 PLC：联机后将自动读取 {}-{} 原始 Holding Register（可随时切换数值 / Bool 显示）",
+                        RAW_SCAN_START, end_addr
+                    )),
+            );
+        }
+        for offset in 0..count {
+            let addr = RAW_SCAN_START.saturating_add(offset);
+            let word_opt = live_frame.and_then(|f| f.registers.get(&addr).copied());
+            let word = word_opt.unwrap_or(0);
+            let val_text = match word_opt {
+                Some(w) => format!("{} | 0x{:04X}", w, w),
+                None => "--".to_string(),
+            };
+            let val_color = match word_opt {
+                Some(w) if w != 0 => rgb(0x38bdf8),
+                Some(_) => rgb(0x94a3b8),
+                None => rgb(0x64748b),
+            };
+
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .bg(rgb(0x0b0f17))
+                .border_1()
+                .border_color(if word_opt.is_some_and(|w| w != 0) {
+                    rgb(0x1e3a5f)
+                } else {
+                    rgb(0x1f2937)
+                })
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(rgb(0xfbbf24))
+                                .font_semibold()
+                                .child(addr.to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_color(val_color).child(val_text))
+                                .child(
+                                    div()
+                                        .id(("raw-dec-minus", addr as usize))
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .bg(rgb(0x1e293b))
+                                        .border_1()
+                                        .border_color(rgb(0x334155))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(0x334155)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.adjust_word(addr, -1, cx);
+                                        }))
+                                        .child("-"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("raw-dec-plus", addr as usize))
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .bg(rgb(0x1e293b))
+                                        .border_1()
+                                        .border_color(rgb(0x334155))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(0x334155)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.adjust_word(addr, 1, cx);
+                                        }))
+                                        .child("+"),
+                                ),
+                        ),
+                );
+
+            if bool_mode {
+                let mut bits = div().flex().flex_row().flex_wrap().items_start().gap_1();
+                for bit_pos in 0..16u8 {
+                    let is_on = word_opt.is_some() && ((word >> bit_pos) & 1) == 1;
+                    bits = bits.child(
+                        div()
+                            .id(("raw-bit", ((addr as usize) << 4) | (bit_pos as usize)))
+                            .w(px(36.0))
+                            .py_0p5()
+                            .rounded_sm()
+                            .text_center()
+                            .text_xs()
+                            .cursor_pointer()
+                            .bg(if is_on { rgb(0x0284c7) } else { rgb(0x111827) })
+                            .border_1()
+                            .border_color(if is_on { rgb(0x38bdf8) } else { rgb(0x1f2937) })
+                            .text_color(if is_on { rgb(0xf8fafc) } else { rgb(0x64748b) })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.flip_bit(addr, bit_pos, cx);
+                            }))
+                            .child(format!("{}:{}", bit_pos, if is_on { 1 } else { 0 })),
+                    );
+                }
+                row = row.child(bits);
+            }
+            reg_list = reg_list.child(row);
+        }
+    } else if let Some(frame) = frame {
+        for desc in &frame.reg_descs {
+            let word = frame.registers.get(&desc.addr).copied().unwrap_or(0);
+            let addr = desc.addr;
+
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(0x0b0f17))
+                .border_1()
+                .border_color(rgb(0x1f2937))
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(rgb(0xfbbf24))
+                                .font_semibold()
+                                .child(format!("{}  {}", desc.addr, desc.label)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_color(rgb(0x38bdf8)).child(
+                                    if frame.is_preview {
+                                        "--".to_string()
+                                    } else {
+                                        format!("{} | 0x{:04X}", word, word)
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .id(("dec-minus", addr as usize))
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .bg(rgb(0x1e293b))
+                                        .border_1()
+                                        .border_color(rgb(0x334155))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(0x334155)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.adjust_word(addr, -1, cx);
+                                        }))
+                                        .child("-"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("dec-plus", addr as usize))
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .bg(rgb(0x1e293b))
+                                        .border_1()
+                                        .border_color(rgb(0x334155))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(0x334155)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.adjust_word(addr, 1, cx);
+                                        }))
+                                        .child("+"),
+                                ),
+                        ),
+                );
+
+            if bool_mode || desc.is_bitmap {
+                let mut bits = div().flex().flex_row().flex_wrap().items_start().gap_1();
+                for bit_pos in 0..16u8 {
+                    let is_on = !frame.is_preview && ((word >> bit_pos) & 1) == 1;
+                    bits = bits.child(
+                        div()
+                            .id(("bit", ((addr as usize) << 4) | (bit_pos as usize)))
+                            .w(px(36.0))
+                            .py_0p5()
+                            .rounded_sm()
+                            .text_center()
+                            .text_xs()
+                            .cursor_pointer()
+                            .bg(if is_on { rgb(0x0284c7) } else { rgb(0x111827) })
+                            .border_1()
+                            .border_color(if is_on { rgb(0x38bdf8) } else { rgb(0x1f2937) })
+                            .text_color(if is_on { rgb(0xf8fafc) } else { rgb(0x64748b) })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.flip_bit(addr, bit_pos, cx);
+                            }))
+                            .child(format!("{}:{}", bit_pos, if is_on { 1 } else { 0 })),
+                    );
+                }
+                row = row.child(bits);
+            }
+            reg_list = reg_list.child(row);
+        }
+    } else {
+        reg_list = reg_list.child(
+            div()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(0x0b0f17))
+                .text_xs()
+                .text_color(rgb(0x64748b))
+                .child("尚未应用除尘器点表；可切回「原始寄存器」直接监控原始 Holding Register。"),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(toolbar)
+        .child(reg_list)
 }
