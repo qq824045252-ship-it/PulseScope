@@ -5,6 +5,7 @@ mod excel;
 mod history;
 mod model;
 mod poller;
+mod recorder;
 mod ui;
 mod wizard;
 

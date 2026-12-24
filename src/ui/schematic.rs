@@ -144,6 +144,7 @@ fn render_timing_strip(
     timing: &TimingStats,
     is_preview: bool,
     has_offline: bool,
+    now_ms: u64,
 ) -> impl IntoElement {
     let (v_pulse, s_pulse) = if is_preview {
         ("--".to_string(), "连接后自动统计脉宽与间隔".to_string())
@@ -173,7 +174,7 @@ fn render_timing_strip(
             .last_completed_chamber
             .map(|c| format!("箱#{}", c))
             .unwrap_or_else(|| "采集中".to_string());
-        let sub = if let Some((live_ch, live_ms)) = timing.live_chamber_elapsed() {
+        let sub = if let Some((live_ch, live_ms)) = timing.live_chamber_elapsed(now_ms) {
             format!("当前箱#{} 已运行 {}", live_ch, fmt_duration_ms(Some(live_ms)))
         } else {
             format!("均值 {}", fmt_duration_ms(timing.avg_chamber_cycle_ms()))
@@ -1083,7 +1084,12 @@ pub fn render_schematic(
                 .pt_2()
                 .border_t_1()
                 .border_color(rgb(0x1e293b))
-                .child(render_timing_strip(timing, frame.is_preview, has_offline)),
+                .child(render_timing_strip(
+                    timing,
+                    frame.is_preview,
+                    has_offline,
+                    frame.sample_ms,
+                )),
         );
     }
 

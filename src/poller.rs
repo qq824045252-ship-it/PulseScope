@@ -1,17 +1,20 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use chrono::Local;
 use tokio::sync::mpsc;
 use tokio_modbus::prelude::*;
 use tokio_serial::{DataBits, Parity, StopBits};
 
-use crate::decoder::{decode_frame, probe_frame};
+use crate::decoder::{decode_frame_at, probe_frame_at};
 use crate::model::{
     BmsPointTable, ConnState, DecodedFrame, RegisterMap, SerialDataBits, SerialParity,
     SerialStopBits, SourceConfig,
 };
+use crate::recorder::{RecHeader, RecWriter, format_reg_range_label};
 
 /// 原始寄存器抽屉默认起始地址（40001-based Holding Register）
 pub const RAW_SCAN_START: u16 = 40001;
@@ -38,6 +41,8 @@ pub enum PollerCmd {
     SetAllowLiveWrite(bool),
     ManualFlipBit { addr: u16, bit: u8 },
     ManualWriteWord { addr: u16, val: u16 },
+    StartRecording { path: PathBuf, header: RecHeader },
+    StopRecording,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +51,14 @@ pub enum PollerEvent {
     ConnState(ConnState, String),
     Status(String),
     Error(String),
+    RecStatus {
+        active: bool,
+        frames: u64,
+        duration_ms: u64,
+        bytes: u64,
+        range_label: String,
+        path: Option<PathBuf>,
+    },
 }
 
 /// 枚举本机可用串口（用于 Modbus RTU 配置）
@@ -87,6 +100,11 @@ pub fn spawn_poller(
                 let mut probe_addrs: BTreeSet<u16> = BTreeSet::new();
                 // 原始寄存器抽屉连续读取范围（默认 None，由 UI 启动后按需开启 40001..=40031）
                 let mut raw_scan: Option<(u16, u16)> = None;
+                // 进程内单调采样时钟起点
+                let session_start = Instant::now();
+                // 录制状态：(writer, 录制起点, 路径)
+                let mut rec_state: Option<(RecWriter, Instant, PathBuf)> = None;
+                let mut rec_force_keyframe = false;
 
                 loop {
                     let poll_ms = match &source {
@@ -112,6 +130,17 @@ pub fn spawn_poller(
                                     source = SourceConfig::Disconnected;
                                     regs.clear();
                                     prev_regs.clear();
+                                    if let Some((w, _, path)) = rec_state.take() {
+                                        let st = w.stats();
+                                        let _ = ev_tx.send(PollerEvent::RecStatus {
+                                            active: false,
+                                            frames: st.frames,
+                                            duration_ms: st.duration_ms,
+                                            bytes: st.bytes,
+                                            range_label: String::new(),
+                                            path: Some(path),
+                                        });
+                                    }
                                     let _ = ev_tx.send(PollerEvent::ConnState(
                                         ConnState::Disconnected,
                                         "已断开 PLC 连接".into(),
@@ -149,7 +178,17 @@ pub fn spawn_poller(
                                 PollerCmd::SetViewIdx(idx) => {
                                     view_idx = idx;
                                     if !regs.is_empty() && !table.is_empty() {
-                                        let frame = decode_frame(&table, view_idx, &regs, &prev_regs, tick);
+                                        let sample_ms = session_start.elapsed().as_millis() as u64;
+                                        let ts = Local::now().format("%H:%M:%S%.3f").to_string();
+                                        let frame = decode_frame_at(
+                                            &table,
+                                            view_idx,
+                                            &regs,
+                                            &prev_regs,
+                                            tick,
+                                            sample_ms,
+                                            ts,
+                                        );
                                         let _ = ev_tx.send(PollerEvent::Frame(frame));
                                     }
                                 }
@@ -175,6 +214,62 @@ pub fn spawn_poller(
                                         val,
                                     )
                                     .await;
+                                }
+                                PollerCmd::StartRecording { path, header } => {
+                                    // 防盲录：无点表且未开启原始扫描时，自动开启默认 40001..=40031 扫描段
+                                    if table.is_empty() && raw_scan.is_none() {
+                                        raw_scan = Some((RAW_SCAN_START, RAW_SCAN_DEFAULT_COUNT));
+                                    }
+                                    match RecWriter::create(&path, &header) {
+                                        Ok(writer) => {
+                                            rec_force_keyframe = true;
+                                            let init_range = if !regs.is_empty() {
+                                                format_reg_range_label(&regs)
+                                            } else if let Some((s, c)) = raw_scan {
+                                                format!("{}..={} ({}词)", s, s + c.saturating_sub(1), c)
+                                            } else {
+                                                "等待首帧".to_string()
+                                            };
+                                            rec_state = Some((writer, Instant::now(), path.clone()));
+                                            let _ = ev_tx.send(PollerEvent::RecStatus {
+                                                active: true,
+                                                frames: 0,
+                                                duration_ms: 0,
+                                                bytes: 0,
+                                                range_label: init_range,
+                                                path: Some(path.clone()),
+                                            });
+                                            let _ = ev_tx.send(PollerEvent::Status(format!(
+                                                "开始录制: {}",
+                                                path.display()
+                                            )));
+                                        }
+                                        Err(err) => {
+                                            let _ = ev_tx.send(PollerEvent::Error(format!(
+                                                "启动录制失败: {}",
+                                                err
+                                            )));
+                                        }
+                                    }
+                                }
+                                PollerCmd::StopRecording => {
+                                    if let Some((writer, _, path)) = rec_state.take() {
+                                        let st = writer.stats();
+                                        let _ = ev_tx.send(PollerEvent::RecStatus {
+                                            active: false,
+                                            frames: st.frames,
+                                            duration_ms: st.duration_ms,
+                                            bytes: st.bytes,
+                                            range_label: String::new(),
+                                            path: Some(path.clone()),
+                                        });
+                                        let _ = ev_tx.send(PollerEvent::Status(format!(
+                                            "录制已停止: {} ({} 帧, {:.1}s)",
+                                            path.display(),
+                                            st.frames,
+                                            st.duration_ms as f64 / 1000.0
+                                        )));
+                                    }
                                 }
                             }
                         }
@@ -204,6 +299,9 @@ pub fn spawn_poller(
                                         match connect_tcp(host, *port, *slave_id, *timeout_ms).await {
                                             Ok(ctx) => {
                                                 live_ctx = Some(ctx);
+                                                if rec_state.is_some() {
+                                                    rec_force_keyframe = true;
+                                                }
                                                 let _ = ev_tx.send(PollerEvent::ConnState(
                                                     ConnState::Connected,
                                                     if has_table {
@@ -234,10 +332,18 @@ pub fn spawn_poller(
                                                 tick += 1;
                                                 prev_regs = regs.clone();
                                                 regs = map;
+                                                let sample_ms = session_start.elapsed().as_millis() as u64;
+                                                let ts = Local::now().format("%H:%M:%S%.3f").to_string();
+                                                record_polled_regs(
+                                                    &mut rec_state,
+                                                    &mut rec_force_keyframe,
+                                                    &regs,
+                                                    &ev_tx,
+                                                );
                                                 let frame = if has_table {
-                                                    decode_frame(&table, view_idx, &regs, &prev_regs, tick)
+                                                    decode_frame_at(&table, view_idx, &regs, &prev_regs, tick, sample_ms, ts)
                                                 } else {
-                                                    probe_frame(&regs, &prev_regs, tick)
+                                                    probe_frame_at(&regs, &prev_regs, tick, sample_ms, ts)
                                                 };
                                                 let _ = ev_tx.send(PollerEvent::Frame(frame));
                                             }
@@ -272,6 +378,9 @@ pub fn spawn_poller(
                                         ) {
                                             Ok(ctx) => {
                                                 live_ctx = Some(ctx);
+                                                if rec_state.is_some() {
+                                                    rec_force_keyframe = true;
+                                                }
                                                 let _ = ev_tx.send(PollerEvent::ConnState(
                                                     ConnState::Connected,
                                                     if has_table {
@@ -302,10 +411,18 @@ pub fn spawn_poller(
                                                 tick += 1;
                                                 prev_regs = regs.clone();
                                                 regs = map;
+                                                let sample_ms = session_start.elapsed().as_millis() as u64;
+                                                let ts = Local::now().format("%H:%M:%S%.3f").to_string();
+                                                record_polled_regs(
+                                                    &mut rec_state,
+                                                    &mut rec_force_keyframe,
+                                                    &regs,
+                                                    &ev_tx,
+                                                );
                                                 let frame = if has_table {
-                                                    decode_frame(&table, view_idx, &regs, &prev_regs, tick)
+                                                    decode_frame_at(&table, view_idx, &regs, &prev_regs, tick, sample_ms, ts)
                                                 } else {
-                                                    probe_frame(&regs, &prev_regs, tick)
+                                                    probe_frame_at(&regs, &prev_regs, tick, sample_ms, ts)
                                                 };
                                                 let _ = ev_tx.send(PollerEvent::Frame(frame));
                                             }
@@ -328,6 +445,47 @@ pub fn spawn_poller(
         .expect("failed to spawn poller thread");
 
     (cmd_tx, ev_rx)
+}
+
+fn record_polled_regs(
+    rec_state: &mut Option<(RecWriter, Instant, PathBuf)>,
+    rec_force_keyframe: &mut bool,
+    regs: &RegisterMap,
+    ev_tx: &mpsc::UnboundedSender<PollerEvent>,
+) {
+    let Some((writer, rec_start, path)) = rec_state.as_mut() else {
+        return;
+    };
+    let t_ms = rec_start.elapsed().as_millis() as u64;
+    match writer.write_frame(t_ms, regs, *rec_force_keyframe) {
+        Ok(()) => {
+            *rec_force_keyframe = false;
+            let st = writer.stats();
+            if st.frames == 1 || st.frames % 5 == 0 {
+                let _ = ev_tx.send(PollerEvent::RecStatus {
+                    active: true,
+                    frames: st.frames,
+                    duration_ms: st.duration_ms,
+                    bytes: st.bytes,
+                    range_label: format_reg_range_label(regs),
+                    path: Some(path.clone()),
+                });
+            }
+        }
+        Err(err) => {
+            let p = path.clone();
+            *rec_state = None;
+            let _ = ev_tx.send(PollerEvent::RecStatus {
+                active: false,
+                frames: 0,
+                duration_ms: 0,
+                bytes: 0,
+                range_label: String::new(),
+                path: Some(p),
+            });
+            let _ = ev_tx.send(PollerEvent::Error(format!("录制写入失败，已自动停止: {}", err)));
+        }
+    }
 }
 
 async fn handle_fc06_write(
@@ -753,5 +911,62 @@ mod tests {
 
         let _ = cmd_tx.send(PollerCmd::Disconnect);
         stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn test_recording_without_point_table_auto_enables_raw_scan() {
+        let mut regs = vec![0u16; 40];
+        regs[0] = 321; // 40001
+        regs[30] = 654; // 40031
+        let (port, stop) = spawn_mock_modbus_slave(regs);
+        let (cmd_tx, mut ev_rx) = spawn_poller(BmsPointTable::default());
+
+        let rec_path = std::env::temp_dir().join(format!(
+            "pulsescope_poller_rec_{}.psrec",
+            std::process::id()
+        ));
+        let header = crate::recorder::RecHeader {
+            v: crate::recorder::REC_VERSION,
+            started_at: chrono::Local::now().to_rfc3339(),
+            source: format!("TCP 127.0.0.1:{} [ID=1] 60ms", port),
+            poll_ms: 60,
+            mismatch_timeout_ms: 3000,
+            table: None,
+        };
+
+        let _ = cmd_tx.send(PollerCmd::Connect(SourceConfig::ModbusTcp {
+            host: "127.0.0.1".into(),
+            port,
+            slave_id: 1,
+            poll_ms: 60,
+            timeout_ms: 800,
+        }));
+        let _ = cmd_tx.send(PollerCmd::StartRecording {
+            path: rec_path.clone(),
+            header,
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut recorded = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(PollerEvent::RecStatus { active: true, frames, .. }) = ev_rx.try_recv() {
+                if frames >= 1 {
+                    recorded = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = cmd_tx.send(PollerCmd::StopRecording);
+        let _ = cmd_tx.send(PollerCmd::Disconnect);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(recorded, "无点表启动录制应自动开启原始扫描并录到有效帧");
+
+        let session = crate::recorder::RecSession::load(&rec_path).expect("录制的 .psrec 应可正常加载");
+        assert!(!session.is_empty());
+        let r0 = session.regs_at(0);
+        assert_eq!(r0.get(&40001), Some(&321));
+        assert_eq!(r0.get(&40031), Some(&654));
+        let _ = std::fs::remove_file(&rec_path);
     }
 }

@@ -1,6 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use chrono::Local;
+
+/// 进程内单调毫秒时钟（用于实时采样，不受系统 NTP 校时回跳影响）
+pub fn monotonic_now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 
 use crate::model::{
     AnalogReading, BitBinding, BmsPointTable, ChamberSnapshot, ChamberSource, DecodedFrame,
@@ -41,12 +49,18 @@ fn eval_pair_state(active_sig: Option<bool>, rest_sig: Option<bool>) -> PoppetSt
     }
 }
 
-/// 配置引导临时探测帧：尚未应用任何点表时，仅携带原始寄存器快照供向导第 2 步实时显示 DEC/HEX/Bit。
-pub fn probe_frame(regs: &RegisterMap, prev_regs: &RegisterMap, tick: u64) -> DecodedFrame {
-    let timestamp = Local::now().format("%H:%M:%S%.3f").to_string();
+/// 配置引导临时探测帧（显式指定采样毫秒与时间戳，供实时采集与回放共用）。
+pub fn probe_frame_at(
+    regs: &RegisterMap,
+    prev_regs: &RegisterMap,
+    tick: u64,
+    sample_ms: u64,
+    timestamp: String,
+) -> DecodedFrame {
     DecodedFrame {
         tick,
         is_preview: false,
+        sample_ms,
         timestamp,
         running: None,
         registers: regs.clone(),
@@ -58,19 +72,25 @@ pub fn probe_frame(regs: &RegisterMap, prev_regs: &RegisterMap, tick: u64) -> De
     }
 }
 
+/// 配置引导临时探测帧：尚未应用任何点表时，仅携带原始寄存器快照供向导第 2 步实时显示 DEC/HEX/Bit。
+pub fn probe_frame(regs: &RegisterMap, prev_regs: &RegisterMap, tick: u64) -> DecodedFrame {
+    let timestamp = Local::now().format("%H:%M:%S%.3f").to_string();
+    probe_frame_at(regs, prev_regs, tick, monotonic_now_ms(), timestamp)
+}
+
 /// 生成待机预览帧（导入点表后、连接 PLC 前即可直观看到解析出的箱体/阀门/寄存器结构）
 pub fn preview_frame(table: &BmsPointTable, view_idx: usize) -> Option<DecodedFrame> {
     if table.is_empty() || table.views.is_empty() {
         return None;
     }
     let empty = RegisterMap::new();
-    let mut frame = decode_frame(table, view_idx, &empty, &empty, 0);
+    let mut frame = decode_frame_at(table, view_idx, &empty, &empty, 0, 0, String::new());
     frame.is_preview = true;
     frame.anomalies.clear();
     Some(frame)
 }
 
-/// 完全按点表的 `ViewSpec` 与 `GroupSpec` 动态解码 Holding Register 帧
+/// 完全按点表的 `ViewSpec` 与 `GroupSpec` 动态解码 Holding Register 帧（实时便捷封装）
 pub fn decode_frame(
     table: &BmsPointTable,
     view_idx: usize,
@@ -79,6 +99,19 @@ pub fn decode_frame(
     tick: u64,
 ) -> DecodedFrame {
     let timestamp = Local::now().format("%H:%M:%S%.3f").to_string();
+    decode_frame_at(table, view_idx, regs, prev_regs, tick, monotonic_now_ms(), timestamp)
+}
+
+/// 完全按点表的 `ViewSpec` 与 `GroupSpec` 动态解码 Holding Register 帧（显式指定采样毫秒与时间戳）
+pub fn decode_frame_at(
+    table: &BmsPointTable,
+    view_idx: usize,
+    regs: &RegisterMap,
+    prev_regs: &RegisterMap,
+    tick: u64,
+    sample_ms: u64,
+    timestamp: String,
+) -> DecodedFrame {
     let mut reg_desc_map: BTreeMap<u16, RegisterDesc> = BTreeMap::new();
     let mut mark_reg = |addr: u16, label: &str, is_bitmap: bool| {
         reg_desc_map.entry(addr).or_insert_with(|| RegisterDesc {
@@ -131,6 +164,7 @@ pub fn decode_frame(
     DecodedFrame {
         tick,
         is_preview: false,
+        sample_ms,
         timestamp,
         running,
         registers: regs.clone(),

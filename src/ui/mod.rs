@@ -5,7 +5,13 @@ mod wizard;
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::StyledExt;
 use gpui_kit::*;
@@ -13,7 +19,7 @@ use tokio::sync::mpsc;
 
 use crate::ai_bridge::AiBridge;
 use crate::debug_entry::DebugEntry;
-use crate::decoder::preview_frame;
+use crate::decoder::{decode_frame_at, preview_frame, probe_frame_at};
 use crate::excel::{export_bms_template_xlsx, load_bms_excel};
 use crate::history::HistoryRing;
 use crate::model::{
@@ -21,7 +27,29 @@ use crate::model::{
     SourceConfig,
 };
 use crate::poller::{PollerCmd, PollerEvent, RAW_SCAN_DEFAULT_COUNT, RAW_SCAN_MAX_COUNT, RAW_SCAN_START, list_serial_ports, spawn_poller};
+use crate::recorder::{
+    REC_VERSION, RecHeader, RecSession, default_recording_path, format_rel_ms,
+    playback_step_wait_ms,
+};
 use crate::wizard::{PointSlotKind, WizardProfile};
+
+const PLAYBACK_SPEEDS: [f32; 5] = [0.25, 0.5, 1.0, 2.0, 5.0];
+const PLAYBACK_WARMUP_MS: u64 = 60_000;
+
+/// UI 侧纯内存回放控制器：与 poller 线程彻底解耦，Seek / 单步 / 改点表重解码微秒级同步完成。
+pub struct PlaybackState {
+    pub session: RecSession,
+    pub file_name: String,
+    pub cursor: usize,
+    pub paused: bool,
+    pub speed: f32,
+    pub loop_enabled: bool,
+    pub last_wall_tick: Instant,
+    /// 累计待消费的墙钟毫秒数（支持高倍速单拍推进多帧，消除 33ms 节拍器量化漂移）
+    pub accum_ms: f64,
+    pub dragging_seek: bool,
+    pub last_drag_preview: Instant,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
@@ -213,6 +241,16 @@ pub struct PulseScopeApp {
     pub status_line: String,
     pub history: HistoryRing,
     pub cmd_tx: mpsc::UnboundedSender<PollerCmd>,
+    // 录制状态（由 poller 后台线程回报）
+    pub rec_active: bool,
+    pub rec_frames: u64,
+    pub rec_duration_ms: u64,
+    pub rec_range_label: String,
+    pub rec_path: Option<PathBuf>,
+    // 回放状态（UI 侧纯内存控制，进入回放自动断开 poller 保证只读）
+    pub playback: Option<PlaybackState>,
+    pub playback_running: Arc<AtomicBool>,
+    pub seek_bar_x_w: Rc<Cell<(f32, f32)>>,
 }
 
 const BAUD_RATES: [u32; 6] = [4800, 9600, 19200, 38400, 57600, 115200];
@@ -244,11 +282,47 @@ impl PulseScopeApp {
             .cloned()
             .unwrap_or_else(|| "/dev/ttyUSB0".into());
 
+        // 轻量级回放驱动节拍：仅在 playback_running=true 时每 33ms 唤醒 UI 推进回放帧，空闲零开销
+        let playback_running = Arc::new(AtomicBool::new(false));
+        let (pb_tx, mut pb_rx) = mpsc::unbounded_channel::<()>();
+        let pb_flag = playback_running.clone();
+        std::thread::Builder::new()
+            .name("pulse-scope-playback-ticker".into())
+            .spawn(move || loop {
+                if pb_flag.load(Ordering::Relaxed) {
+                    if pb_tx.send(()).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(33));
+                } else {
+                    if pb_tx.is_closed() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })
+            .ok();
+
+        cx.spawn(async move |this, cx| {
+            while pb_rx.recv().await.is_some() {
+                let ok = this.update(cx, |app, cx| {
+                    app.tick_playback(cx);
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         cx.spawn(async move |this, cx| {
             while let Some(ev) = ev_rx.recv().await {
                 let ok = this.update(cx, |app, cx| {
                     match ev {
                         PollerEvent::Frame(frame) => {
+                            if app.is_playback() {
+                                return;
+                            }
                             app.conn_state = ConnState::Connected;
                             if app.table.is_empty()
                                 && frame.groups.is_empty()
@@ -267,6 +341,10 @@ impl PulseScopeApp {
                             }
                         }
                         PollerEvent::ConnState(st, msg) => {
+                            if app.is_playback() {
+                                app.conn_state = st;
+                                return;
+                            }
                             app.conn_state = st;
                             app.status_line = msg.clone();
                             app.history.push_info(
@@ -276,6 +354,9 @@ impl PulseScopeApp {
                             app.log_scroll_handle.scroll_to_bottom();
                         }
                         PollerEvent::Status(msg) => {
+                            if app.is_playback() {
+                                return;
+                            }
                             app.status_line = msg.clone();
                             app.history.push_info(
                                 chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
@@ -284,15 +365,33 @@ impl PulseScopeApp {
                             app.log_scroll_handle.scroll_to_bottom();
                         }
                         PollerEvent::Error(err) => {
+                            if app.is_playback() {
+                                return;
+                            }
                             app.status_line = err.clone();
                             app.history.push_info(
                                 chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
                                 format!("! {}", err),
                             );
                         }
+                        PollerEvent::RecStatus {
+                            active,
+                            frames,
+                            duration_ms,
+                            bytes: _,
+                            range_label,
+                            path,
+                        } => {
+                            app.rec_active = active;
+                            app.rec_frames = frames;
+                            app.rec_duration_ms = duration_ms;
+                            app.rec_range_label = range_label;
+                            if path.is_some() {
+                                app.rec_path = path;
+                            }
+                        }
                     }
-                    app.ai_bridge
-                        .update(&app.source, app.conn_state, &app.table, &app.history);
+                    app.sync_ai_bridge();
                     cx.notify();
                 });
                 if ok.is_err() {
@@ -349,8 +448,16 @@ impl PulseScopeApp {
             timeout_ms_str: "1500".into(),
             serial_ports,
             status_line: "可先点右上「连接」连接设备，再导入 Excel 点表或手动配置公共点位 · AI 状态接口 127.0.0.1:18088/snapshot".into(),
-            history: HistoryRing::new(300, 160),
+            history: HistoryRing::new(600, 300),
             cmd_tx,
+            rec_active: false,
+            rec_frames: 0,
+            rec_duration_ms: 0,
+            rec_range_label: String::new(),
+            rec_path: None,
+            playback: None,
+            playback_running,
+            seek_bar_x_w: Rc::new(Cell::new((0.0, 400.0))),
         };
         let _ = app.cmd_tx.send(PollerCmd::SetRawScan(Some((
             RAW_SCAN_START,
@@ -430,11 +537,32 @@ impl PulseScopeApp {
             } else if self.show_drawer {
                 self.show_drawer = false;
                 self.sync_wizard_probe(cx);
+            } else if self.is_playback() {
+                self.stop_playback(cx);
+                return;
             }
             cx.notify();
             return;
         }
         let Some(field) = self.editing_field else {
+            if self.is_playback()
+                && !ev.keystroke.modifiers.control
+                && !ev.keystroke.modifiers.alt
+                && !ev.keystroke.modifiers.platform
+            {
+                match ev.keystroke.key.as_str() {
+                    "space" => {
+                        self.playback_toggle_pause(cx);
+                    }
+                    "left" => {
+                        self.playback_step(-1, cx);
+                    }
+                    "right" => {
+                        self.playback_step(1, cx);
+                    }
+                    _ => {}
+                }
+            }
             return;
         };
         if ev.keystroke.modifiers.control
@@ -707,9 +835,12 @@ impl PulseScopeApp {
             self.wizard_profile = profile;
             self.wizard_lane_idx = 0;
         }
-        self.ai_bridge
-            .update(&self.source, self.conn_state, &self.table, &self.history);
         let _ = self.cmd_tx.send(PollerCmd::SetTable(wire));
+        if let Some(cur) = self.playback.as_ref().map(|p| p.cursor) {
+            self.playback_seek_commit(cur, cx);
+            return;
+        }
+        self.sync_ai_bridge();
         cx.notify();
     }
 
@@ -765,18 +896,24 @@ impl PulseScopeApp {
             let wire = next_table.clone();
             self.apply_table_local(next_table, status);
             self.probe_frame = None;
-            self.ai_bridge
-                .update(&self.source, self.conn_state, &self.table, &self.history);
             let _ = self.cmd_tx.send(PollerCmd::SetTable(wire));
+            if let Some(cur) = self.playback.as_ref().map(|p| p.cursor) {
+                self.playback_seek_commit(cur, cx);
+            } else {
+                self.sync_ai_bridge();
+            }
         } else {
             let status = format!(
                 "已完成 {} 路架构定型：请在右侧「点表」填写寄存器号（或导入通用表自动预填对应地址），再点击「应用生效」",
                 self.wizard_profile.lanes.len()
             );
             self.apply_table_local(BmsPointTable::default(), status);
-            self.ai_bridge
-                .update(&self.source, self.conn_state, &self.table, &self.history);
             let _ = self.cmd_tx.send(PollerCmd::SetTable(BmsPointTable::default()));
+            if let Some(cur) = self.playback.as_ref().map(|p| p.cursor) {
+                self.playback_seek_commit(cur, cx);
+            } else {
+                self.sync_ai_bridge();
+            }
         }
         self.sync_wizard_probe(cx);
         cx.notify();
@@ -903,11 +1040,14 @@ impl PulseScopeApp {
                 self.show_wizard_modal = false;
                 self.wizard_error = None;
                 self.probe_frame = None;
-                self.ai_bridge
-                    .update(&self.source, self.conn_state, &self.table, &self.history);
                 self.clear_wizard_probe();
                 let _ = self.cmd_tx.send(PollerCmd::SetTable(wire));
-                cx.notify();
+                if let Some(cur) = self.playback.as_ref().map(|p| p.cursor) {
+                    self.playback_seek_commit(cur, cx);
+                } else {
+                    self.sync_ai_bridge();
+                    cx.notify();
+                }
             }
             Err(err) => {
                 self.wizard_error = Some(err.to_string());
@@ -1062,8 +1202,7 @@ impl PulseScopeApp {
     }
 
     pub fn export_ai_snapshot(&mut self, cx: &mut Context<Self>) {
-        self.ai_bridge
-            .update(&self.source, self.conn_state, &self.table, &self.history);
+        self.sync_ai_bridge();
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name("pulsescope_snapshot.json")
             .add_filter("JSON 诊断快照", &["json"])
@@ -1122,8 +1261,7 @@ impl PulseScopeApp {
         } else {
             format!("正在连接 {} ...", cfg.summary())
         };
-        self.ai_bridge
-            .update(&self.source, self.conn_state, &self.table, &self.history);
+        self.sync_ai_bridge();
         let _ = self.cmd_tx.send(PollerCmd::Connect(cfg));
         cx.notify();
     }
@@ -1132,11 +1270,14 @@ impl PulseScopeApp {
         self.source = SourceConfig::Disconnected;
         self.conn_state = ConnState::Disconnected;
         self.show_conn_modal = false;
+        self.probe_frame = None;
+        self.rec_active = false;
         if self.table.is_empty() {
             self.history.clear_wave();
             self.hover_sample = None;
         }
         let _ = self.cmd_tx.send(PollerCmd::Disconnect);
+        self.sync_ai_bridge();
         cx.notify();
     }
 
@@ -1224,16 +1365,628 @@ impl PulseScopeApp {
     /// 启用/取消勾选变化后的统一处理：
     /// 不清空历史曲线，而是用新点表重新解码已有帧（保留原始寄存器与时间戳），
     /// 仅让被取消的轨道隐藏、其余曲线原样保留；同时通知轮询线程只更新点表不重置缓存。
+    pub fn sync_ai_bridge(&self) {
+        let pb_label = self.playback.as_ref().map(|pb| {
+            format!(
+                "回放 {} ({}/{})",
+                pb.file_name,
+                pb.cursor + 1,
+                pb.session.len()
+            )
+        });
+        self.ai_bridge.update(
+            &self.source,
+            self.conn_state,
+            &self.table,
+            &self.history,
+            self.probe_frame.as_ref(),
+            pb_label.as_deref(),
+        );
+    }
+
+    pub fn is_playback(&self) -> bool {
+        self.playback.is_some()
+    }
+
+    pub fn toggle_recording(&mut self, cx: &mut Context<Self>) {
+        if self.is_playback() {
+            self.status_line = "回放模式下不支持录制".into();
+            cx.notify();
+            return;
+        }
+        if self.rec_active {
+            let _ = self.cmd_tx.send(PollerCmd::StopRecording);
+            cx.notify();
+            return;
+        }
+        if !self.source.is_connected_target() {
+            self.status_line = "请先连接 PLC 设备后再开始录制".into();
+            cx.notify();
+            return;
+        }
+        // 若当前处于实时暂停态，启动录制时自动恢复采样，避免录出 0 帧
+        if self.paused {
+            self.paused = false;
+            let _ = self.cmd_tx.send(PollerCmd::SetPaused(false));
+        }
+        let path = default_recording_path();
+        let poll_ms = match &self.source {
+            SourceConfig::ModbusTcp { poll_ms, .. }
+            | SourceConfig::ModbusRtu { poll_ms, .. } => *poll_ms,
+            SourceConfig::Disconnected => 200,
+        };
+        let header = RecHeader {
+            v: REC_VERSION,
+            started_at: chrono::Local::now().to_rfc3339(),
+            source: self.source.summary(),
+            poll_ms,
+            mismatch_timeout_ms: self.history.mismatch_timeout_ms,
+            table: (!self.table.is_empty()).then(|| self.table.clone()),
+        };
+        self.rec_path = Some(path.clone());
+        let _ = self.cmd_tx.send(PollerCmd::StartRecording { path, header });
+        cx.notify();
+    }
+
+    pub fn open_playback_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PulseScope 录制文件", &["psrec"])
+            .pick_file()
+        {
+            self.start_playback_from_path(path, cx);
+        }
+    }
+
+    pub fn start_playback_from_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let session = match RecSession::load(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                self.status_line = format!("打开录制文件失败: {}", err);
+                cx.notify();
+                return;
+            }
+        };
+
+        // 进入回放前自动停止录制并物理断开 PLC，保证 100% 只读
+        if self.rec_active {
+            let _ = self.cmd_tx.send(PollerCmd::StopRecording);
+            self.rec_active = false;
+        }
+        if self.source.is_connected_target() {
+            self.source = SourceConfig::Disconnected;
+            self.conn_state = ConnState::Disconnected;
+            let _ = self.cmd_tx.send(PollerCmd::Disconnect);
+        }
+        self.allow_live_write = false;
+        let _ = self.cmd_tx.send(PollerCmd::SetAllowLiveWrite(false));
+        self.show_conn_modal = false;
+
+        // 若当前工作区无点表且录制文件附带完整点表快照，自动恢复点表与告警宽限，并同步给 poller
+        if self.table.is_empty() {
+            if let Some(snap_table) = session.header.table.clone() {
+                self.history.mismatch_timeout_ms = session.header.mismatch_timeout_ms;
+                self.point_dict = Some(snap_table.clone());
+                self.table = snap_table.clone();
+                self.view_idx = 0;
+                if let Some(profile) = WizardProfile::from_point_table(&self.table) {
+                    self.wizard_profile = profile;
+                    self.wizard_lane_idx = 0;
+                }
+                let _ = self.cmd_tx.send(PollerCmd::SetTable(snap_table));
+            }
+        }
+
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        let total_frames = session.len();
+        let dur_str = format_rel_ms(session.duration_ms());
+        self.playback = Some(PlaybackState {
+            session,
+            file_name: file_name.clone(),
+            cursor: 0,
+            paused: false,
+            speed: 1.0,
+            loop_enabled: false,
+            last_wall_tick: Instant::now(),
+            accum_ms: 0.0,
+            dragging_seek: false,
+            last_drag_preview: Instant::now(),
+        });
+        self.playback_running.store(true, Ordering::Relaxed);
+        self.status_line = format!("正在回放 {} ({} 帧 · {})", file_name, total_frames, dur_str);
+        self.playback_seek_commit(0, cx);
+    }
+
+    pub fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        self.playback_running.store(false, Ordering::Relaxed);
+        if let Some(pb) = self.playback.take() {
+            self.status_line = format!("已退出回放: {}", pb.file_name);
+        }
+        self.probe_frame = None;
+        self.history.clear_all();
+        self.hover_sample = None;
+        self.sync_ai_bridge();
+        cx.notify();
+    }
+
+    pub fn playback_toggle_pause(&mut self, cx: &mut Context<Self>) {
+        let Some(pb) = self.playback.as_mut() else {
+            return;
+        };
+        if pb.paused {
+            // 若停在末帧按播放，自动从第 0 帧重新播放
+            let at_end = pb.cursor + 1 >= pb.session.len();
+            pb.paused = false;
+            pb.last_wall_tick = Instant::now();
+            pb.accum_ms = 0.0;
+            self.playback_running.store(true, Ordering::Relaxed);
+            if at_end {
+                self.playback_seek_commit(0, cx);
+                return;
+            }
+        } else {
+            pb.paused = true;
+            pb.accum_ms = 0.0;
+            self.playback_running.store(false, Ordering::Relaxed);
+        }
+        cx.notify();
+    }
+
+    pub fn playback_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some((cur, len)) = self.playback.as_ref().map(|p| (p.cursor, p.session.len())) else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        let target = if delta < 0 {
+            cur.saturating_sub((-delta) as usize)
+        } else {
+            (cur + delta as usize).min(len - 1)
+        };
+        if let Some(pb) = self.playback.as_mut() {
+            pb.paused = true;
+        }
+        self.playback_running.store(false, Ordering::Relaxed);
+        if delta == 1 && target == cur + 1 {
+            self.playback_advance_one(target, cx);
+        } else {
+            self.playback_seek_commit(target, cx);
+        }
+    }
+
+    pub fn playback_set_speed(&mut self, speed: f32, cx: &mut Context<Self>) {
+        if let Some(pb) = self.playback.as_mut() {
+            pb.speed = speed;
+            pb.last_wall_tick = Instant::now();
+            pb.accum_ms = 0.0;
+        }
+        cx.notify();
+    }
+
+    pub fn playback_toggle_loop(&mut self, cx: &mut Context<Self>) {
+        if let Some(pb) = self.playback.as_mut() {
+            pb.loop_enabled = !pb.loop_enabled;
+        }
+        cx.notify();
+    }
+
+    /// 拖动进度条期间的低开销单帧预览：仅解码当前帧刷新工艺图与原始寄存器，松手后再完整重建 60s 窗口。
+    pub fn playback_seek_preview(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(pb) = self.playback.as_mut() else {
+            return;
+        };
+        if pb.session.is_empty() {
+            return;
+        }
+        let target = idx.min(pb.session.len() - 1);
+        pb.cursor = target;
+        pb.last_drag_preview = Instant::now();
+        pb.last_wall_tick = Instant::now();
+        let regs = pb.session.regs_at(target);
+        let prev = if target > 0 {
+            pb.session.regs_at(target - 1)
+        } else {
+            regs.clone()
+        };
+        let t_ms = pb.session.t_ms_at(target);
+        let ts = pb.session.timestamp_at(target);
+
+        if self.table.is_empty() {
+            self.probe_frame = Some(probe_frame_at(&regs, &prev, target as u64 + 1, t_ms, ts));
+        } else {
+            let frame = decode_frame_at(
+                &self.table,
+                self.view_idx,
+                &regs,
+                &prev,
+                target as u64 + 1,
+                t_ms,
+                ts,
+            );
+            self.probe_frame = None;
+            if let Some(last) = self.history.frames.back_mut() {
+                *last = frame;
+            } else {
+                self.history.frames.push_back(frame);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Seek / 单步后退 / Loop / 回放态改点表后的完整窗口重建（回溯最近 60s，受 ring 容量封顶）。
+    pub fn playback_seek_commit(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let (target, window, timestamps) = {
+            let Some(pb) = self.playback.as_mut() else {
+                return;
+            };
+            if pb.session.is_empty() {
+                return;
+            }
+            let target = idx.min(pb.session.len() - 1);
+            pb.cursor = target;
+            pb.dragging_seek = false;
+            pb.last_wall_tick = Instant::now();
+            pb.accum_ms = 0.0;
+            let cap = self.history.max_frames.max(self.wave_window);
+            self.history.ensure_frame_capacity(cap);
+            let win = pb.session.window_by_duration(target, PLAYBACK_WARMUP_MS, cap);
+            let tss: Vec<String> = win.iter().map(|(fi, _, _)| pb.session.timestamp_at(*fi)).collect();
+            (target, win, tss)
+        };
+
+        self.history.clear_all();
+        self.hover_sample = None;
+
+        if self.table.is_empty() {
+            if let Some(((fi, t_ms, regs), ts)) = window.last().zip(timestamps.last()) {
+                let prev = if window.len() >= 2 {
+                    window[window.len() - 2].2.clone()
+                } else {
+                    regs.clone()
+                };
+                self.probe_frame = Some(probe_frame_at(regs, &prev, *fi as u64 + 1, *t_ms, ts.clone()));
+            }
+        } else {
+            self.probe_frame = None;
+            let mut prev_regs: Option<crate::model::RegisterMap> = None;
+            for ((fi, t_ms, regs), ts) in window.into_iter().zip(timestamps.into_iter()) {
+                let prev = prev_regs.as_ref().unwrap_or(&regs);
+                let frame = decode_frame_at(
+                    &self.table,
+                    self.view_idx,
+                    &regs,
+                    prev,
+                    fi as u64 + 1,
+                    t_ms,
+                    ts,
+                );
+                self.history.push_frame(frame);
+                prev_regs = Some(regs);
+            }
+            self.log_scroll_handle.scroll_to_bottom();
+        }
+        let _ = target;
+        self.sync_ai_bridge();
+        cx.notify();
+    }
+
+    fn playback_advance_one(&mut self, next_idx: usize, cx: &mut Context<Self>) {
+        let (regs, prev, t_ms, ts) = {
+            let Some(pb) = self.playback.as_mut() else {
+                return;
+            };
+            if next_idx >= pb.session.len() {
+                return;
+            }
+            let prev = if next_idx > 0 {
+                pb.session.regs_at(next_idx - 1)
+            } else {
+                pb.session.regs_at(0)
+            };
+            let regs = pb.session.regs_at(next_idx);
+            let t_ms = pb.session.t_ms_at(next_idx);
+            let ts = pb.session.timestamp_at(next_idx);
+            pb.cursor = next_idx;
+            (regs, prev, t_ms, ts)
+        };
+
+        if self.table.is_empty() {
+            self.probe_frame = Some(probe_frame_at(&regs, &prev, next_idx as u64 + 1, t_ms, ts));
+        } else {
+            self.probe_frame = None;
+            let frame = decode_frame_at(
+                &self.table,
+                self.view_idx,
+                &regs,
+                &prev,
+                next_idx as u64 + 1,
+                t_ms,
+                ts,
+            );
+            if self.history.push_frame(frame) {
+                self.log_scroll_handle.scroll_to_bottom();
+            }
+        }
+        self.sync_ai_bridge();
+        cx.notify();
+    }
+
+    fn tick_playback(&mut self, cx: &mut Context<Self>) {
+        // 累计墙钟时间（封顶 500ms 防止休眠唤醒突发跳帧），单次最多推进 16 帧以精确支撑 5x 高倍速
+        {
+            let Some(pb) = self.playback.as_mut() else {
+                self.playback_running.store(false, Ordering::Relaxed);
+                return;
+            };
+            if pb.paused || pb.dragging_seek || pb.session.is_empty() {
+                pb.last_wall_tick = Instant::now();
+                return;
+            }
+            let elapsed_ms = (pb.last_wall_tick.elapsed().as_secs_f64() * 1000.0).min(500.0);
+            pb.last_wall_tick = Instant::now();
+            pb.accum_ms += elapsed_ms;
+        }
+
+        let mut progressed = false;
+        for _ in 0..16 {
+            enum Step {
+                Wait,
+                Advance(usize),
+                LoopRestart,
+                Finish,
+            }
+            let step = {
+                let Some(pb) = self.playback.as_mut() else {
+                    return;
+                };
+                let next_idx = pb.cursor + 1;
+                if next_idx >= pb.session.len() {
+                    if pb.loop_enabled {
+                        pb.accum_ms = 0.0;
+                        Step::LoopRestart
+                    } else {
+                        pb.paused = true;
+                        pb.accum_ms = 0.0;
+                        Step::Finish
+                    }
+                } else {
+                    let dt_ms = pb
+                        .session
+                        .t_ms_at(next_idx)
+                        .saturating_sub(pb.session.t_ms_at(pb.cursor));
+                    let wait_ms =
+                        playback_step_wait_ms(dt_ms, pb.session.header.poll_ms, pb.speed) as f64;
+                    if pb.accum_ms >= wait_ms {
+                        pb.accum_ms -= wait_ms;
+                        Step::Advance(next_idx)
+                    } else {
+                        Step::Wait
+                    }
+                }
+            };
+
+            match step {
+                Step::Wait => break,
+                Step::Advance(next_idx) => {
+                    self.playback_advance_one(next_idx, cx);
+                    progressed = true;
+                }
+                Step::LoopRestart => {
+                    self.playback_seek_commit(0, cx);
+                    return;
+                }
+                Step::Finish => {
+                    self.playback_running.store(false, Ordering::Relaxed);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if progressed {
+            self.sync_ai_bridge();
+            cx.notify();
+        }
+    }
+
+    fn render_playback_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(pb) = self.playback.as_ref() else {
+            return div().into_any_element();
+        };
+        let total = pb.session.len();
+        let cursor = pb.cursor;
+        let cur_ms = pb.session.t_ms_at(cursor);
+        let total_ms = pb.session.duration_ms();
+        let ratio = if total <= 1 {
+            1.0f32
+        } else {
+            (cursor as f32 / (total - 1) as f32).clamp(0.0, 1.0)
+        };
+        let seek_rect_for_paint = self.seek_bar_x_w.clone();
+        let seek_rect_for_down = self.seek_bar_x_w.clone();
+        let seek_rect_for_move = self.seek_bar_x_w.clone();
+        let total_for_down = total;
+        let total_for_move = total;
+
+        let mut speed_btns = div().flex().flex_row().items_center().gap_1();
+        for spd in PLAYBACK_SPEEDS {
+            let active = (pb.speed - spd).abs() < 0.01;
+            let label = if (spd - spd.round()).abs() < 0.01 {
+                format!("{}x", spd as i32)
+            } else {
+                format!("{}x", spd)
+            };
+            speed_btns = speed_btns.child(
+                dark_btn(
+                    ("pb-spd", (spd * 100.0) as usize),
+                    label,
+                    if active { BtnStyle::Primary } else { BtnStyle::Ghost },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.playback_set_speed(spd, cx))),
+            );
+        }
+
+        div()
+            .id("playback-bar")
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .h(px(36.0))
+            .px_4()
+            .bg(rgb(0x111827))
+            .border_b_1()
+            .border_color(rgb(0x312e81))
+            .child(
+                dark_btn(
+                    "pb-play-pause",
+                    if pb.paused { "▶ 播放" } else { "⏸ 暂停" },
+                    if pb.paused { BtnStyle::Success } else { BtnStyle::Primary },
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.playback_toggle_pause(cx))),
+            )
+            .child(
+                dark_btn("pb-prev", "◀ 上一帧", BtnStyle::Normal)
+                    .on_click(cx.listener(|this, _, _, cx| this.playback_step(-1, cx))),
+            )
+            .child(
+                dark_btn("pb-next", "下一帧 ▶", BtnStyle::Normal)
+                    .on_click(cx.listener(|this, _, _, cx| this.playback_step(1, cx))),
+            )
+            .child(speed_btns)
+            .child(
+                dark_btn(
+                    "pb-loop",
+                    if pb.loop_enabled { "循环:开" } else { "循环:关" },
+                    if pb.loop_enabled { BtnStyle::Primary } else { BtnStyle::Ghost },
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.playback_toggle_loop(cx))),
+            )
+            .child(
+                div()
+                    .id("pb-seek-track")
+                    .flex_1()
+                    .h(px(22.0))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                            if total_for_down == 0 {
+                                return;
+                            }
+                            let (bx, bw) = seek_rect_for_down.get();
+                            if bw <= 1.0 {
+                                return;
+                            }
+                            let frac = ((f32::from(ev.position.x) - bx) / bw).clamp(0.0, 1.0);
+                            let idx = ((frac * total_for_down.saturating_sub(1) as f32).round())
+                                as usize;
+                            if let Some(p) = this.playback.as_mut() {
+                                p.dragging_seek = true;
+                            }
+                            this.playback_seek_preview(idx, cx);
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
+                        let should_preview = this.playback.as_ref().is_some_and(|p| {
+                            p.dragging_seek
+                                && p.last_drag_preview.elapsed() >= Duration::from_millis(60)
+                        });
+                        if !should_preview || total_for_move == 0 {
+                            return;
+                        }
+                        let (bx, bw) = seek_rect_for_move.get();
+                        if bw <= 1.0 {
+                            return;
+                        }
+                        let frac = ((f32::from(ev.position.x) - bx) / bw).clamp(0.0, 1.0);
+                        let idx =
+                            ((frac * total_for_move.saturating_sub(1) as f32).round()) as usize;
+                        this.playback_seek_preview(idx, cx);
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _window, cx| {
+                            if let Some(cur) = this
+                                .playback
+                                .as_ref()
+                                .filter(|p| p.dragging_seek)
+                                .map(|p| p.cursor)
+                            {
+                                this.playback_seek_commit(cur, cx);
+                            }
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            move |_bounds, _window, _cx| ratio,
+                            move |bounds, ratio, window, _cx| {
+                                seek_rect_for_paint
+                                    .set((f32::from(bounds.origin.x), f32::from(bounds.size.width)));
+                                let track_h = px(6.0);
+                                let track_y =
+                                    bounds.origin.y + (bounds.size.height - track_h) * 0.5;
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(bounds.origin.x, track_y),
+                                        size(bounds.size.width, track_h),
+                                    ),
+                                    rgb(0x1e293b),
+                                ));
+                                let fill_w = px(f32::from(bounds.size.width) * ratio);
+                                window.paint_quad(fill(
+                                    Bounds::new(point(bounds.origin.x, track_y), size(fill_w, track_h)),
+                                    rgb(0x6366f1),
+                                ));
+                                let max_thumb_off = (f32::from(bounds.size.width) - 10.0).max(0.0);
+                                let thumb_x = bounds.origin.x
+                                    + px((f32::from(fill_w) - 5.0).clamp(0.0, max_thumb_off));
+                                let thumb_y = bounds.origin.y + (bounds.size.height - px(14.0)) * 0.5;
+                                window.paint_quad(fill(
+                                    Bounds::new(point(thumb_x, thumb_y), size(px(10.0), px(14.0))),
+                                    rgb(0xe0e7ff),
+                                ));
+                            },
+                        )
+                        .w_full()
+                        .h_full(),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xc7d2fe))
+                    .child(format!(
+                        "{} / {} · {}/{}",
+                        format_rel_ms(cur_ms),
+                        format_rel_ms(total_ms),
+                        cursor + 1,
+                        total
+                    )),
+            )
+            .child(
+                dark_btn("pb-exit", "退出回放", BtnStyle::Danger)
+                    .on_click(cx.listener(|this, _, _, cx| this.stop_playback(cx))),
+            )
+            .into_any_element()
+    }
+
     fn after_selection_changed(&mut self, cx: &mut Context<Self>) {
         self.history.redecode_with_table(&self.table, self.view_idx);
-        self.ai_bridge
-            .update(&self.source, self.conn_state, &self.table, &self.history);
+        self.sync_ai_bridge();
         let _ = self.cmd_tx.send(PollerCmd::UpdateTable(self.table.clone()));
         cx.notify();
     }
 
     pub fn set_view_idx(&mut self, idx: usize, cx: &mut Context<Self>) {
         self.view_idx = idx;
+        if let Some(cur) = self.playback.as_ref().map(|p| p.cursor) {
+            self.playback_seek_commit(cur, cx);
+            return;
+        }
         self.history.clear_wave();
         self.hover_sample = None;
         let _ = self.cmd_tx.send(PollerCmd::SetViewIdx(idx));
@@ -1250,12 +2003,18 @@ impl PulseScopeApp {
     }
 
     pub fn toggle_live_write(&mut self, cx: &mut Context<Self>) {
+        if self.is_playback() {
+            return;
+        }
         self.allow_live_write = !self.allow_live_write;
         let _ = self.cmd_tx.send(PollerCmd::SetAllowLiveWrite(self.allow_live_write));
         cx.notify();
     }
 
     pub fn flip_bit(&mut self, addr: u16, bit: u8, cx: &mut Context<Self>) {
+        if self.is_playback() {
+            return;
+        }
         let _ = self.cmd_tx.send(PollerCmd::ManualFlipBit { addr, bit });
         cx.notify();
     }
@@ -1270,6 +2029,9 @@ impl PulseScopeApp {
     }
 
     pub fn adjust_word(&mut self, addr: u16, delta: i32, cx: &mut Context<Self>) {
+        if self.is_playback() {
+            return;
+        }
         let cur = self
             .history
             .latest()
@@ -1637,44 +2399,56 @@ impl PulseScopeApp {
 impl Render for PulseScopeApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_active = self.source.is_connected_target();
+        let is_playback = self.is_playback();
         let preview_table = (self.table.is_empty() && self.wizard_structure_locked)
             .then(|| self.wizard_profile.to_preview_point_table());
         let render_table = preview_table.as_ref().unwrap_or(&self.table);
-        let active_frame = if self.table.is_empty() && !is_active && preview_table.is_none() {
-            // 未连接且未配置点表：不展示任何历史残留帧，回到「先连接设备」引导页。
-            None
-        } else {
-            self.history
-                .latest()
-                .cloned()
-                .or_else(|| preview_frame(render_table, self.view_idx))
-        };
+        let active_frame =
+            if self.table.is_empty() && !is_active && !is_playback && preview_table.is_none() {
+                // 未连接、未回放且未配置点表：不展示任何历史残留帧，回到「先连接设备」引导页。
+                None
+            } else {
+                self.history
+                    .latest()
+                    .cloned()
+                    .or_else(|| preview_frame(render_table, self.view_idx))
+            };
 
-        let (badge_bg, badge_border, badge_fg, badge_text) = match self.conn_state {
-            ConnState::Connected => (
-                rgb(0x064e3b),
-                rgb(0x10b981),
-                rgb(0xd1fae5),
-                format!("已连接 · {}", self.source.summary()),
-            ),
-            ConnState::Connecting => (
-                rgb(0x78350f),
-                rgb(0xf59e0b),
-                rgb(0xfef3c7),
-                format!("连接中 · {}", self.source.summary()),
-            ),
-            ConnState::Error => (
-                rgb(0x881337),
-                rgb(0xf43f5e),
-                rgb(0xfecdd3),
-                format!("通讯异常 · {}", self.source.summary()),
-            ),
-            ConnState::Disconnected => (
-                rgb(0x1e293b),
-                rgb(0x475569),
-                rgb(0x94a3b8),
-                "未连接".into(),
-            ),
+        let (badge_bg, badge_border, badge_fg, badge_text) = if let Some(pb) = self.playback.as_ref()
+        {
+            (
+                rgb(0x312e81),
+                rgb(0x818cf8),
+                rgb(0xe0e7ff),
+                format!("回放中 · {}", pb.file_name),
+            )
+        } else {
+            match self.conn_state {
+                ConnState::Connected => (
+                    rgb(0x064e3b),
+                    rgb(0x10b981),
+                    rgb(0xd1fae5),
+                    format!("已连接 · {}", self.source.summary()),
+                ),
+                ConnState::Connecting => (
+                    rgb(0x78350f),
+                    rgb(0xf59e0b),
+                    rgb(0xfef3c7),
+                    format!("连接中 · {}", self.source.summary()),
+                ),
+                ConnState::Error => (
+                    rgb(0x881337),
+                    rgb(0xf43f5e),
+                    rgb(0xfecdd3),
+                    format!("通讯异常 · {}", self.source.summary()),
+                ),
+                ConnState::Disconnected => (
+                    rgb(0x1e293b),
+                    rgb(0x475569),
+                    rgb(0x94a3b8),
+                    "未连接".into(),
+                ),
+            }
         };
 
         // 单一数据驱动视图不显示任何预设切换标签
@@ -1725,8 +2499,8 @@ impl Render for PulseScopeApp {
                     )
                     .child(view_tabs),
             )
-            .child(
-                div()
+            .child({
+                let mut right_tools = div()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1744,8 +2518,9 @@ impl Render for PulseScopeApp {
                                 this.open_wizard(cx);
                             }
                         })),
-                    )
-                    .child(
+                    );
+                if !is_playback {
+                    right_tools = right_tools.child(
                         dark_btn(
                             "top-conn-cfg",
                             "连接配置",
@@ -1758,7 +2533,9 @@ impl Render for PulseScopeApp {
                             }
                             cx.notify();
                         })),
-                    )
+                    );
+                }
+                right_tools = right_tools
                     .child(
                         dark_btn(
                             "top-drawer-btn",
@@ -1794,34 +2571,65 @@ impl Render for PulseScopeApp {
                             BtnStyle::Ghost,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.export_ai_snapshot(cx))),
-                    )
-                    .child(
+                    );
+                if is_active && !is_playback {
+                    let rec_label = if self.rec_active {
+                        if self.rec_range_label.is_empty() {
+                            format!("■ {} · {}帧", format_rel_ms(self.rec_duration_ms), self.rec_frames)
+                        } else {
+                            format!(
+                                "■ {} · {}",
+                                format_rel_ms(self.rec_duration_ms),
+                                self.rec_range_label
+                            )
+                        }
+                    } else {
+                        "● 录制".to_string()
+                    };
+                    right_tools = right_tools.child(
                         dark_btn(
-                            "top-pause",
-                            if self.paused {
-                "继续"
-            } else {
-                "暂停"
-            },
-                            if self.paused { BtnStyle::Primary } else { BtnStyle::Normal },
+                            "top-rec-toggle",
+                            rec_label,
+                            if self.rec_active { BtnStyle::Danger } else { BtnStyle::Normal },
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx))),
+                    );
+                }
+                right_tools = right_tools.child(
+                    dark_btn(
+                        "top-playback-btn",
+                        if is_playback { "打开其他回放" } else { "回放" },
+                        if is_playback { BtnStyle::Primary } else { BtnStyle::Normal },
                     )
-                    .child(
-                        dark_btn(
-                            "top-conn-toggle",
-                            if is_active { "断开" } else { "连接" },
-                            if is_active { BtnStyle::Danger } else { BtnStyle::Success },
+                    .on_click(cx.listener(|this, _, _, cx| this.open_playback_dialog(cx))),
+                );
+                if !is_playback {
+                    right_tools = right_tools
+                        .child(
+                            dark_btn(
+                                "top-pause",
+                                if self.paused { "继续" } else { "暂停" },
+                                if self.paused { BtnStyle::Primary } else { BtnStyle::Normal },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if is_active {
-                                this.disconnect_now(cx);
-                            } else {
-                                this.connect_now(cx);
-                            }
-                        })),
-                    ),
-            );
+                        .child(
+                            dark_btn(
+                                "top-conn-toggle",
+                                if is_active { "断开" } else { "连接" },
+                                if is_active { BtnStyle::Danger } else { BtnStyle::Success },
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_active {
+                                    this.disconnect_now(cx);
+                                } else {
+                                    this.connect_now(cx);
+                                }
+                            })),
+                        );
+                }
+                right_tools
+            });
 
         // 全宽主区：上区「100% 工艺示意图 + 时序统计」，下区「100% 高示波器波形（可单轨折叠）」
         let workspace = div()
@@ -1837,7 +2645,7 @@ impl Render for PulseScopeApp {
                 render_table,
                 &self.history,
                 &self.status_line,
-                is_active,
+                is_active || is_playback,
                 cx,
             ))
             .child(waveform::render_waveform(
@@ -1854,27 +2662,83 @@ impl Render for PulseScopeApp {
                 cx,
             ));
 
+        let root_seek_rect = self.seek_bar_x_w.clone();
         let mut root = div()
             .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                 this.handle_key_down(ev, cx);
             }))
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
+                let Some((dragging, total, ready, cur)) = this.playback.as_ref().map(|p| {
+                    (
+                        p.dragging_seek,
+                        p.session.len(),
+                        p.last_drag_preview.elapsed() >= Duration::from_millis(60),
+                        p.cursor,
+                    )
+                }) else {
+                    return;
+                };
+                if !dragging {
+                    return;
+                }
+                // 若用户在窗口外松开左键，回到窗口移动时立即落定，避免 dragging_seek 永久卡住
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.playback_seek_commit(cur, cx);
+                    return;
+                }
+                if !ready || total == 0 {
+                    return;
+                }
+                let (bx, bw) = root_seek_rect.get();
+                if bw <= 1.0 {
+                    return;
+                }
+                let frac = ((f32::from(ev.position.x) - bx) / bw).clamp(0.0, 1.0);
+                let idx = ((frac * total.saturating_sub(1) as f32).round()) as usize;
+                this.playback_seek_preview(idx, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    if let Some(cur) = this
+                        .playback
+                        .as_ref()
+                        .filter(|p| p.dragging_seek)
+                        .map(|p| p.cursor)
+                    {
+                        this.playback_seek_commit(cur, cx);
+                    }
+                }),
+            )
             .flex()
             .flex_col()
             .size_full()
             .overflow_hidden()
             .bg(rgb(0x0b0f17))
             .text_color(rgb(0xe2e8f0))
-            .child(top_bar)
-            .child(workspace);
+            .child(top_bar);
+
+        if is_playback {
+            root = root.child(self.render_playback_bar(cx));
+        }
+
+        root = root.child(workspace);
+
+        // 预先克隆为自有值，避免不可变借用 self.probe_frame 与后续 render_conn_modal(&mut self) 冲突
+        let live_or_probe: Option<DecodedFrame> = active_frame
+            .as_ref()
+            .filter(|f| !f.is_preview)
+            .or(self.probe_frame.as_ref())
+            .or(active_frame.as_ref())
+            .cloned();
 
         if self.show_drawer {
-            let drawer_frame = active_frame.as_ref().or(self.probe_frame.as_ref());
             root = root.child(
                 div()
                     .absolute()
-                    .top(px(46.0))
+                    .top(px(if is_playback { 82.0 } else { 46.0 }))
                     .right_0()
                     .bottom_0()
                     .flex()
@@ -1882,7 +2746,7 @@ impl Render for PulseScopeApp {
                     .child(registers::render_right_drawer(
                         self,
                         active_frame.as_ref(),
-                        drawer_frame,
+                        live_or_probe.as_ref(),
                         cx,
                     )),
             );
@@ -1893,8 +2757,7 @@ impl Render for PulseScopeApp {
         }
 
         if self.show_wizard_modal {
-            let wizard_frame = active_frame.as_ref().or(self.probe_frame.as_ref());
-            root = root.child(wizard::render_wizard_modal(self, wizard_frame, cx));
+            root = root.child(wizard::render_wizard_modal(self, live_or_probe.as_ref(), cx));
         }
 
         root

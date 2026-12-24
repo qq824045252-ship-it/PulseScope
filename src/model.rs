@@ -1,6 +1,35 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+mod matrix_bitmap_serde {
+    use super::BitBinding;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S>(
+        map: &BTreeMap<(u16, u16), BitBinding>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let items: Vec<((u16, u16), &BitBinding)> = map.iter().map(|(&k, v)| (k, v)).collect();
+        items.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(u16, u16), BitBinding>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let items = Vec::<((u16, u16), BitBinding)>::deserialize(deserializer)?;
+        Ok(items.into_iter().collect())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BitBinding {
     pub addr: u16,
     pub bit: u8,
@@ -8,21 +37,21 @@ pub struct BitBinding {
     pub desc: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalogChannel {
     pub name: String,
     pub addr: u16,
     pub note: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexBinding {
     pub addr: u16,
     pub max_val: u16,
     pub base: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedRowInfo {
     pub desc: String,
     pub tag: String,
@@ -82,7 +111,7 @@ pub fn coalesce_addr_set(
 }
 
 /// 数据驱动的箱体信号来源（完全由导入的 Excel 点表动态生成）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ChamberSource {
     /// 离线喷吹：提升阀 Bitmap —— 三组独立信号对，绝不混用或覆盖：
     /// 1. 线圈对: coil_on(得电) / coil_off(失电)
@@ -103,16 +132,16 @@ pub enum ChamberSource {
 }
 
 /// 数据驱动的脉冲阀信号来源（支持 n+m Bitmap、n+m Index、n×m 矩阵 Bitmap）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PulseSource {
     SharedBitmap(BTreeMap<u16, BitBinding>),
     SharedIndex(IndexBinding),
-    MatrixBitmap(BTreeMap<(u16, u16), BitBinding>),
+    MatrixBitmap(#[serde(with = "matrix_bitmap_serde")] BTreeMap<(u16, u16), BitBinding>),
     None,
 }
 
 /// 单个清灰分组定义（由点表或配置引导生成，每路独立）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupSpec {
     pub name: String,
     pub chamber_count: u16,
@@ -125,14 +154,14 @@ pub struct GroupSpec {
 }
 
 /// 从点表识别出的候选监控分组（默认不启用，由用户勾选实际使用的点位）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupOption {
     pub key: String,
     pub group: GroupSpec,
 }
 
 /// 顶部通道视图（由点表动态生成，仅包含用户启用后的分组）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewSpec {
     pub id: String,
     pub label: String,
@@ -140,7 +169,7 @@ pub struct ViewSpec {
 }
 
 /// 提升阀动作信号极性（不同厂家/气动阀存在得电关闭与得电打开两种接法）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PoppetPolarity {
     /// 默认：得电 = 下压关闭离线，失电 = 抬升打开过滤
     #[default]
@@ -150,7 +179,7 @@ pub enum PoppetPolarity {
 }
 
 /// 统一的点表结构：完全数据驱动
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BmsPointTable {
     pub poppet_polarity: PoppetPolarity,
     pub source_name: String,
@@ -328,6 +357,8 @@ pub type RegisterMap = BTreeMap<u16, u16>;
 pub struct DecodedFrame {
     pub tick: u64,
     pub is_preview: bool,
+    /// 单调采样时刻（ms）：实时模式取自单调时钟，回放模式直接取 `.psrec` 录制偏移 `t`。
+    pub sample_ms: u64,
     pub timestamp: String,
     pub running: Option<bool>,
     pub registers: RegisterMap,

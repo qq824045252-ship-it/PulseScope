@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::time::Instant;
 
 use crate::model::{BmsPointTable, ChangeEvent, DecodedFrame, EventKind, PoppetState};
 
@@ -13,27 +12,27 @@ pub struct TimingStats {
     pub active_group_key: String,
     pub total_chambers: usize,
 
-    /// 每个分组最近一次脉冲阀上升沿时间（用于计算相邻喷吹间隔）
-    pulse_last_edge_at: BTreeMap<usize, Instant>,
-    /// (分组序号, 阀号) → 本阀上升沿时间（逐阀独立计算脉宽）
-    pulse_active: BTreeMap<(usize, u16), Instant>,
+    /// 每个分组最近一次脉冲阀上升沿采样时刻（ms，用于计算相邻喷吹间隔）
+    pulse_last_edge_at: BTreeMap<usize, u64>,
+    /// (分组序号, 阀号) → 本阀上升沿采样时刻（ms，逐阀独立计算脉宽）
+    pulse_active: BTreeMap<(usize, u16), u64>,
     pub pulse_interval_ms: Option<u64>,
     pub last_pulse_width_ms: Option<u64>,
     pulse_intervals: VecDeque<u64>,
 
     prev_poppet_states: BTreeMap<u16, PoppetState>,
     prev_online_states: BTreeMap<u16, bool>,
-    chamber_down_starts: BTreeMap<u16, Instant>,
-    active_chamber_start: Option<(u16, Instant)>,
+    chamber_down_starts: BTreeMap<u16, u64>,
+    active_chamber_start: Option<(u16, u64)>,
     pub chamber_cycle_ms: Option<u64>,
     pub last_completed_chamber: Option<u16>,
     chamber_cycles: VecDeque<u64>,
 
-    last_poppet_lift: Option<(u16, Instant)>,
+    last_poppet_lift: Option<(u16, u64)>,
     pub poppet_lift_interval_ms: Option<u64>,
     pub poppet_lift_pair: String,
 
-    round_start_at: Option<Instant>,
+    round_start_at: Option<u64>,
     pub round_completed: BTreeSet<u16>,
     pub full_round_cycle_ms: Option<u64>,
     pub completed_rounds: u32,
@@ -88,9 +87,9 @@ impl TimingStats {
         Some(sum / self.chamber_cycles.len() as u64)
     }
 
-    pub fn live_chamber_elapsed(&self) -> Option<(u16, u64)> {
+    pub fn live_chamber_elapsed(&self, now_ms: u64) -> Option<(u16, u64)> {
         self.active_chamber_start
-            .map(|(ch, st)| (ch, st.elapsed().as_millis() as u64))
+            .map(|(ch, st)| (ch, now_ms.saturating_sub(st)))
     }
 
     pub fn estimated_full_round_ms(&self) -> Option<u64> {
@@ -125,7 +124,7 @@ impl TimingStats {
     }
 
     /// 仅针对单个分组（一路）进行独立脉冲与箱体时序统计，避免多路并行时互相覆盖。
-    pub fn observe_group(&mut self, now: Instant, group: &crate::model::GroupSnapshot) {
+    pub fn observe_group(&mut self, now_ms: u64, group: &crate::model::GroupSnapshot) {
         let key = format!("{}#{}", group.name, group.chambers.len());
         if self.active_group_key != key {
             self.reset();
@@ -136,18 +135,23 @@ impl TimingStats {
                 self.prev_online_states.insert(ch.num, ch.active_online);
             }
             for v in Self::active_vals_of(group) {
-                self.pulse_active.insert((0, v), now);
-                self.pulse_last_edge_at.insert(0, now);
+                self.pulse_active.insert((0, v), now_ms);
+                self.pulse_last_edge_at.insert(0, now_ms);
             }
             return;
         }
 
         self.total_chambers = group.chambers.len();
-        self.observe_group_pulses(now, 0, group);
-        self.observe_group_chambers(now, group);
+        self.observe_group_pulses(now_ms, 0, group);
+        self.observe_group_chambers(now_ms, group);
     }
 
-    fn observe_group_pulses(&mut self, now: Instant, gi: usize, group: &crate::model::GroupSnapshot) {
+    fn observe_group_pulses(
+        &mut self,
+        now_ms: u64,
+        gi: usize,
+        group: &crate::model::GroupSnapshot,
+    ) {
         let active_now = Self::active_vals_of(group);
         let ended: Vec<(usize, u16)> = self
             .pulse_active
@@ -157,7 +161,7 @@ impl TimingStats {
             .collect();
         for key in ended {
             if let Some(st) = self.pulse_active.remove(&key) {
-                let w = now.duration_since(st).as_millis() as u64;
+                let w = now_ms.saturating_sub(st);
                 if w >= 20 {
                     self.last_pulse_width_ms = Some(w);
                 }
@@ -171,7 +175,7 @@ impl TimingStats {
         fresh.sort_unstable();
         for v in fresh {
             if let Some(prev_edge) = self.pulse_last_edge_at.get(&gi).copied() {
-                let iv = now.duration_since(prev_edge).as_millis() as u64;
+                let iv = now_ms.saturating_sub(prev_edge);
                 if iv >= 20 {
                     self.pulse_interval_ms = Some(iv);
                     if self.pulse_intervals.len() >= 30 {
@@ -180,8 +184,8 @@ impl TimingStats {
                     self.pulse_intervals.push_back(iv);
                 }
             }
-            self.pulse_last_edge_at.insert(gi, now);
-            self.pulse_active.insert((gi, v), now);
+            self.pulse_last_edge_at.insert(gi, now_ms);
+            self.pulse_active.insert((gi, v), now_ms);
         }
     }
 
@@ -190,12 +194,10 @@ impl TimingStats {
         if frame.is_preview || frame.groups.is_empty() {
             return;
         }
-        let now = Instant::now();
-        self.observe_group(now, &frame.groups[0]);
+        self.observe_group(frame.sample_ms, &frame.groups[0]);
     }
 
-    fn observe_group_chambers(&mut self, now: Instant, group: &crate::model::GroupSnapshot) {
-
+    fn observe_group_chambers(&mut self, now_ms: u64, group: &crate::model::GroupSnapshot) {
         for ch in &group.chambers {
             let (started, lifted) = if group.is_offline {
                 let prev = self
@@ -217,16 +219,16 @@ impl TimingStats {
             };
 
             if started {
-                self.chamber_down_starts.insert(ch.num, now);
-                self.active_chamber_start = Some((ch.num, now));
+                self.chamber_down_starts.insert(ch.num, now_ms);
+                self.active_chamber_start = Some((ch.num, now_ms));
                 if self.round_start_at.is_none() {
-                    self.round_start_at = Some(now);
+                    self.round_start_at = Some(now_ms);
                 }
             }
 
             if lifted {
                 if let Some(start) = self.chamber_down_starts.remove(&ch.num) {
-                    let dur = now.duration_since(start).as_millis() as u64;
+                    let dur = now_ms.saturating_sub(start);
                     if dur >= 100 {
                         self.chamber_cycle_ms = Some(dur);
                         self.last_completed_chamber = Some(ch.num);
@@ -242,23 +244,23 @@ impl TimingStats {
 
                 if let Some((prev_ch, prev_lift_at)) = self.last_poppet_lift {
                     if prev_ch != ch.num {
-                        let iv = now.duration_since(prev_lift_at).as_millis() as u64;
+                        let iv = now_ms.saturating_sub(prev_lift_at);
                         if iv >= 100 {
                             self.poppet_lift_interval_ms = Some(iv);
                             self.poppet_lift_pair = format!("#{} → #{}", prev_ch, ch.num);
                         }
                     }
                 }
-                self.last_poppet_lift = Some((ch.num, now));
+                self.last_poppet_lift = Some((ch.num, now_ms));
 
                 self.round_completed.insert(ch.num);
                 if self.total_chambers > 0 && self.round_completed.len() >= self.total_chambers {
                     if let Some(rs) = self.round_start_at {
-                        self.full_round_cycle_ms = Some(now.duration_since(rs).as_millis() as u64);
+                        self.full_round_cycle_ms = Some(now_ms.saturating_sub(rs));
                     }
                     self.completed_rounds = self.completed_rounds.saturating_add(1);
                     self.round_completed.clear();
-                    self.round_start_at = Some(now);
+                    self.round_start_at = Some(now_ms);
                 }
             }
         }
@@ -290,7 +292,7 @@ pub struct HistoryRing {
     pub group_timings: Vec<TimingStats>,
     /// 提升阀动作与限位状态持续不一致的宽限时间（默认 3000ms，避免气动行程过渡误报）
     pub mismatch_timeout_ms: u64,
-    mismatch_since: BTreeMap<(usize, u16), Instant>,
+    mismatch_since: BTreeMap<(usize, u16), u64>,
     mismatch_reported: BTreeSet<(usize, u16)>,
 }
 
@@ -321,24 +323,46 @@ impl HistoryRing {
         self.mismatch_reported.clear();
     }
 
-    /// 点表启用/取消勾选变化后，用新点表重新解码历史帧（保留原始寄存器快照与时间戳）。
-    ///
-    /// 这样取消某个信号/分组时只是隐藏对应轨道，已有曲线不会被清空重画。
+    /// 彻底清空波形、时序统计与变化流水（用于回放 Seek / Loop 窗口重建，避免残留重复事件）。
+    pub fn clear_all(&mut self) {
+        self.clear_wave();
+        self.logs.clear();
+    }
+
+    /// 点表启用/取消勾选变化后，用新点表重新解码历史帧（保留原始寄存器快照、采样毫秒与时间戳），
+    /// 并同步按缓冲帧顺序重算时序统计与限位超时状态。
     pub fn redecode_with_table(&mut self, table: &BmsPointTable, view_idx: usize) {
         if table.is_empty() {
             return;
         }
-        for frame in self.frames.iter_mut() {
-            if frame.is_preview {
+        self.timing.reset();
+        self.group_timings.clear();
+        self.mismatch_since.clear();
+        self.mismatch_reported.clear();
+        let mut dummy_events = Vec::new();
+        for i in 0..self.frames.len() {
+            if self.frames[i].is_preview {
                 continue;
             }
-            let ts = frame.timestamp.clone();
-            let tick = frame.tick;
-            let regs = frame.registers.clone();
-            let prev = frame.prev_registers.clone();
-            let mut next = crate::decoder::decode_frame(table, view_idx, &regs, &prev, tick);
-            next.timestamp = ts;
-            *frame = next;
+            let ts = self.frames[i].timestamp.clone();
+            let tick = self.frames[i].tick;
+            let sample_ms = self.frames[i].sample_ms;
+            let regs = self.frames[i].registers.clone();
+            let prev = self.frames[i].prev_registers.clone();
+            let next =
+                crate::decoder::decode_frame_at(table, view_idx, &regs, &prev, tick, sample_ms, ts);
+            self.check_action_limit_mismatch(sample_ms, &next, &mut dummy_events);
+            if self.group_timings.len() != next.groups.len() {
+                self.group_timings
+                    .resize_with(next.groups.len(), TimingStats::default);
+            }
+            for (gi, g) in next.groups.iter().enumerate() {
+                self.group_timings[gi].observe_group(sample_ms, g);
+            }
+            if let Some(first) = next.groups.first() {
+                self.timing.observe_group(sample_ms, first);
+            }
+            self.frames[i] = next;
         }
     }
 
@@ -371,17 +395,17 @@ impl HistoryRing {
             .map(|prev| collect_diff_events(prev, &frame))
             .unwrap_or_default();
         if !frame.is_preview {
-            let now = Instant::now();
-            self.check_action_limit_mismatch(now, &frame, &mut new_events);
+            let now_ms = frame.sample_ms;
+            self.check_action_limit_mismatch(now_ms, &frame, &mut new_events);
             if self.group_timings.len() != frame.groups.len() {
                 self.group_timings
                     .resize_with(frame.groups.len(), TimingStats::default);
             }
             for (gi, g) in frame.groups.iter().enumerate() {
-                self.group_timings[gi].observe_group(now, g);
+                self.group_timings[gi].observe_group(now_ms, g);
             }
             if let Some(first) = frame.groups.first() {
-                self.timing.observe_group(now, first);
+                self.timing.observe_group(now_ms, first);
             }
         }
         let added = !new_events.is_empty();
@@ -397,7 +421,7 @@ impl HistoryRing {
 
     fn check_action_limit_mismatch(
         &mut self,
-        now: Instant,
+        now_ms: u64,
         frame: &DecodedFrame,
         out: &mut Vec<ChangeEvent>,
     ) {
@@ -416,8 +440,8 @@ impl HistoryRing {
                 let key = (gi, ch.num);
                 if ch.action_limit_mismatch {
                     seen.insert(key);
-                    let start = *self.mismatch_since.entry(key).or_insert(now);
-                    let elapsed = now.duration_since(start).as_millis() as u64;
+                    let start = *self.mismatch_since.entry(key).or_insert(now_ms);
+                    let elapsed = now_ms.saturating_sub(start);
                     if elapsed >= timeout_ms && self.mismatch_reported.insert(key) {
                         out.push(ChangeEvent {
                             timestamp: frame.timestamp.clone(),
@@ -478,11 +502,9 @@ pub fn limit_state_label(s: PoppetState) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decoder::decode_frame;
+    use crate::decoder::decode_frame_at;
     use crate::excel::parse_bms_matrix;
     use crate::model::RegisterMap;
-    use std::thread::sleep;
-    use std::time::Duration;
 
     fn index_table() -> crate::model::BmsPointTable {
         let rows = vec![
@@ -507,8 +529,21 @@ mod tests {
         tbl
     }
 
-    fn frame_at(table: &crate::model::BmsPointTable, regs: &RegisterMap, tick: u64) -> DecodedFrame {
-        decode_frame(table, 0, regs, regs, tick)
+    fn frame_at_ms(
+        table: &crate::model::BmsPointTable,
+        regs: &RegisterMap,
+        tick: u64,
+        sample_ms: u64,
+    ) -> DecodedFrame {
+        decode_frame_at(
+            table,
+            0,
+            regs,
+            regs,
+            tick,
+            sample_ms,
+            format!("00:00:{:02}.{:03}", (sample_ms / 1000) % 60, sample_ms % 1000),
+        )
     }
 
     #[test]
@@ -518,26 +553,32 @@ mod tests {
         regs.insert(40020, 1);
         regs.insert(40028, 0b101);
         let mut ring = HistoryRing::new(64, 64);
-        ring.push_frame(frame_at(&table, &regs, 1));
+        ring.push_frame(frame_at_ms(&table, &regs, 1, 0));
         regs.insert(40028, 0b010);
-        ring.push_frame(frame_at(&table, &regs, 2));
+        ring.push_frame(frame_at_ms(&table, &regs, 2, 200));
         assert_eq!(ring.frames.len(), 2);
         let ticks: Vec<u64> = ring.frames.iter().map(|f| f.tick).collect();
+        let sample_ms: Vec<u64> = ring.frames.iter().map(|f| f.sample_ms).collect();
 
-        // 取消勾选脉冲阀信号（分组整体关闭）后重新解码：帧数与时间戳/拍号不变，仅分组被隐藏
+        // 取消勾选脉冲阀信号（分组整体关闭）后重新解码：帧数与时间戳/拍号/sample_ms 不变，仅分组被隐藏
         let mut next = table.clone();
         next.set_group_enabled("poppet", false);
         ring.redecode_with_table(&next, 0);
         assert_eq!(ring.frames.len(), 2, "取消勾选不应清空历史曲线");
         assert_eq!(ring.frames.iter().map(|f| f.tick).collect::<Vec<_>>(), ticks);
+        assert_eq!(
+            ring.frames.iter().map(|f| f.sample_ms).collect::<Vec<_>>(),
+            sample_ms
+        );
         assert!(ring.frames.iter().all(|f| f.groups.is_empty()));
         assert!(ring.frames.iter().all(|f| f.registers.contains_key(&40028)));
 
-        // 重新启用后历史帧恢复原样
+        // 重新启用后历史帧恢复原样，时序统计也同步重算
         ring.redecode_with_table(&table, 0);
         assert_eq!(ring.frames.len(), 2);
         assert_eq!(ring.frames[0].groups.len(), 1);
         assert_eq!(ring.frames[0].groups[0].active_pulse_vals, vec![1, 3]);
+        assert_eq!(ring.timing.pulse_interval_ms, Some(200));
     }
 
     #[test]
@@ -549,14 +590,13 @@ mod tests {
         let mut ring = HistoryRing::new(64, 64);
 
         regs.insert(40015, 1);
-        ring.push_frame(frame_at(&table, &regs, 1));
+        ring.push_frame(frame_at_ms(&table, &regs, 1, 0));
         for v in 2..=5u16 {
-            sleep(Duration::from_millis(30));
             regs.insert(40015, v);
-            ring.push_frame(frame_at(&table, &regs, v as u64));
+            ring.push_frame(frame_at_ms(&table, &regs, v as u64, (v as u64 - 1) * 200));
         }
-        assert!(ring.timing.pulse_interval_ms.is_some(), "连续无停顿也要测到间隔");
-        assert!(ring.timing.last_pulse_width_ms.is_some(), "连续无停顿也要测到上一个阀脉宽");
+        assert_eq!(ring.timing.pulse_interval_ms, Some(200), "连续无停顿也要测到间隔");
+        assert_eq!(ring.timing.last_pulse_width_ms, Some(200), "连续无停顿也要测到上一个阀脉宽");
         let logs: Vec<&ChangeEvent> = ring
             .logs
             .iter()
@@ -573,17 +613,14 @@ mod tests {
         regs.insert(40009, 1);
         let mut ring = HistoryRing::new(64, 64);
         regs.insert(40015, 1);
-        ring.push_frame(frame_at(&table, &regs, 1));
-        sleep(Duration::from_millis(30));
+        ring.push_frame(frame_at_ms(&table, &regs, 1, 0));
         regs.insert(40015, 0);
-        ring.push_frame(frame_at(&table, &regs, 2));
-        let w = ring.timing.last_pulse_width_ms.expect("停顿拍应结算脉宽");
-        assert!(w >= 20);
+        ring.push_frame(frame_at_ms(&table, &regs, 2, 150));
+        assert_eq!(ring.timing.last_pulse_width_ms, Some(150), "停顿拍应结算脉宽");
         assert!(ring.timing.pulse_interval_ms.is_none(), "停顿还没下一下升沿");
-        sleep(Duration::from_millis(30));
         regs.insert(40015, 2);
-        ring.push_frame(frame_at(&table, &regs, 3));
-        assert!(ring.timing.pulse_interval_ms.unwrap() >= 40, "间隔应含停顿拍");
+        ring.push_frame(frame_at_ms(&table, &regs, 3, 500));
+        assert_eq!(ring.timing.pulse_interval_ms, Some(500), "间隔应含停顿拍");
     }
 
     #[test]
@@ -595,21 +632,17 @@ mod tests {
         regs.insert(40021, 0);
         let mut ring = HistoryRing::new(64, 64);
         regs.insert(40028, 0b001);
-        ring.push_frame(frame_at(&table, &regs, 1));
-        sleep(Duration::from_millis(30));
+        ring.push_frame(frame_at_ms(&table, &regs, 1, 0));
         regs.insert(40028, 0b010);
-        ring.push_frame(frame_at(&table, &regs, 2));
-        assert!(ring.timing.last_pulse_width_ms.is_some());
-        assert!(ring.timing.pulse_interval_ms.is_some());
-        sleep(Duration::from_millis(30));
+        ring.push_frame(frame_at_ms(&table, &regs, 2, 120));
+        assert_eq!(ring.timing.last_pulse_width_ms, Some(120));
+        assert_eq!(ring.timing.pulse_interval_ms, Some(120));
         regs.insert(40028, 0);
-        ring.push_frame(frame_at(&table, &regs, 3));
-        let w = ring.timing.last_pulse_width_ms.unwrap();
-        assert!(w >= 20);
-        sleep(Duration::from_millis(30));
+        ring.push_frame(frame_at_ms(&table, &regs, 3, 250));
+        assert_eq!(ring.timing.last_pulse_width_ms, Some(130));
         regs.insert(40028, 0b101);
-        ring.push_frame(frame_at(&table, &regs, 4));
-        assert!(ring.timing.pulse_interval_ms.unwrap() >= 40);
+        ring.push_frame(frame_at_ms(&table, &regs, 4, 620));
+        assert_eq!(ring.timing.pulse_interval_ms, Some(500));
         // 同拍多位都应记录上升沿日志
         let last_logs: Vec<&ChangeEvent> = ring
             .logs
@@ -639,20 +672,20 @@ mod tests {
         regs.insert(40015, 1);
         regs.insert(40011, 2);
         regs.insert(40017, 1);
-        ring.push_frame(frame_at(&tbl, &regs, 1));
+        ring.push_frame(frame_at_ms(&tbl, &regs, 1, 0));
 
         // 仅 B 路脉冲阀推进，A 路保持不变
-        sleep(Duration::from_millis(30));
         regs.insert(40017, 2);
-        ring.push_frame(frame_at(&tbl, &regs, 2));
+        ring.push_frame(frame_at_ms(&tbl, &regs, 2, 300));
 
         assert_eq!(ring.group_timings.len(), 2);
         assert!(
             ring.group_timings[0].pulse_interval_ms.is_none(),
             "A 路未动作，不应被 B 路脉冲污染"
         );
-        assert!(
-            ring.group_timings[1].pulse_interval_ms.is_some(),
+        assert_eq!(
+            ring.group_timings[1].pulse_interval_ms,
+            Some(300),
             "B 路应独立统计到脉冲间隔"
         );
     }
@@ -669,26 +702,66 @@ mod tests {
         tbl.set_group_enabled("poppet", true);
 
         let mut ring = HistoryRing::new(64, 64);
-        ring.mismatch_timeout_ms = 40;
+        ring.mismatch_timeout_ms = 3000;
         let mut regs = RegisterMap::new();
         regs.insert(40020, 1);
         regs.insert(40021, 0);
         regs.insert(40022, 1);
         regs.insert(40023, 0);
-        ring.push_frame(frame_at(&tbl, &regs, 1));
+        ring.push_frame(frame_at_ms(&tbl, &regs, 1, 1000));
+        ring.push_frame(frame_at_ms(&tbl, &regs, 2, 3500));
         assert!(
             ring.logs.iter().all(|e| e.kind != EventKind::Anomaly),
             "未超过宽限时间不应误报"
         );
 
-        sleep(Duration::from_millis(50));
-        ring.push_frame(frame_at(&tbl, &regs, 2));
+        ring.push_frame(frame_at_ms(&tbl, &regs, 3, 4100));
         assert!(
             ring.logs
                 .iter()
                 .any(|e| e.kind == EventKind::Anomaly && e.message.contains("持续不一致")),
             "超过宽限时间应触发不一致告警"
         );
+    }
+
+    #[test]
+    fn test_timing_stats_physical_time_invariant_under_fast_playback() {
+        // 模拟 10 倍速/瞬时回放：墙钟耗时 <1ms，但物理 sample_ms 跨度 12s，
+        // 脉宽、喷吹间隔、单箱周期与当前在运耗时均应严格等于物理毫秒。
+        let table = bitmap_table();
+        let mut ring = HistoryRing::new(64, 64);
+        let mut regs = RegisterMap::new();
+
+        // t=0: 1#箱开
+        regs.insert(40020, 0);
+        regs.insert(40021, 1);
+        regs.insert(40028, 0);
+        ring.push_frame(frame_at_ms(&table, &regs, 1, 0));
+
+        // t=1000: 1#箱下压关闭 + V1 喷吹
+        regs.insert(40020, 1);
+        regs.insert(40021, 0);
+        regs.insert(40028, 0b001);
+        ring.push_frame(frame_at_ms(&table, &regs, 2, 1000));
+        assert_eq!(ring.timing.live_chamber_elapsed(1500), Some((1, 500)));
+
+        // t=1200: V1 结束 (脉宽 200ms)
+        regs.insert(40028, 0);
+        ring.push_frame(frame_at_ms(&table, &regs, 3, 1200));
+        assert_eq!(ring.timing.last_pulse_width_ms, Some(200));
+
+        // t=4000: V2 喷吹 (间隔 3000ms)
+        regs.insert(40028, 0b010);
+        ring.push_frame(frame_at_ms(&table, &regs, 4, 4000));
+        assert_eq!(ring.timing.pulse_interval_ms, Some(3000));
+
+        // t=13000: 1#箱抬升复位 (单箱周期 12000ms)
+        regs.insert(40020, 0);
+        regs.insert(40021, 1);
+        regs.insert(40028, 0);
+        ring.push_frame(frame_at_ms(&table, &regs, 5, 13000));
+        assert_eq!(ring.timing.chamber_cycle_ms, Some(12000));
+        assert_eq!(ring.timing.live_chamber_elapsed(13500), None);
     }
 }
 

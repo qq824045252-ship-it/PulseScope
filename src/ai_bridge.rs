@@ -62,8 +62,17 @@ impl AiBridge {
         conn_state: ConnState,
         table: &BmsPointTable,
         history: &HistoryRing,
+        probe_frame: Option<&DecodedFrame>,
+        playback_source: Option<&str>,
     ) {
-        let json = build_snapshot_json(source, conn_state, table, history);
+        let json = build_snapshot_json(
+            source,
+            conn_state,
+            table,
+            history,
+            probe_frame,
+            playback_source,
+        );
         if let Ok(mut guard) = self.snapshot_json.write() {
             *guard = json;
         }
@@ -206,13 +215,22 @@ pub fn build_snapshot_json(
     conn_state: ConnState,
     table: &BmsPointTable,
     history: &HistoryRing,
+    probe_frame: Option<&DecodedFrame>,
+    playback_source: Option<&str>,
 ) -> String {
-    let conn_str = match conn_state {
-        ConnState::Disconnected => "disconnected",
-        ConnState::Connecting => "connecting",
-        ConnState::Connected => "connected",
-        ConnState::Error => "error",
+    let conn_str = if playback_source.is_some() {
+        "playback"
+    } else {
+        match conn_state {
+            ConnState::Disconnected => "disconnected",
+            ConnState::Connecting => "connecting",
+            ConnState::Connected => "connected",
+            ConnState::Error => "error",
+        }
     };
+    let source_summary = playback_source
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| source.summary());
 
     let ranges = table
         .coalesce_read_ranges(8, 120)
@@ -276,6 +294,7 @@ pub fn build_snapshot_json(
 
     let raw_regs = history
         .latest()
+        .or(probe_frame)
         .map(|f| {
             f.registers
                 .iter()
@@ -288,7 +307,7 @@ pub fn build_snapshot_json(
     format!(
         r#"{{"tool":"PulseScope","conn_state":"{}","source":"{}","table":"{}","effective_points":{},"fc03_ranges":[{}],"timing_stats":{},"group_timings":[{}],"latest_registers":{{{}}},"recent_frames":[{}],"recent_logs":[{}]}}"#,
         conn_str,
-        esc(&source.summary()),
+        esc(&source_summary),
         esc(&table.source_name),
         table.effective_rows.len(),
         ranges,
