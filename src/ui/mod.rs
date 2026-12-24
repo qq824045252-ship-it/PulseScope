@@ -22,6 +22,7 @@ use crate::debug_entry::DebugEntry;
 use crate::decoder::{decode_frame_at, preview_frame, probe_frame_at};
 use crate::excel::{export_bms_template_xlsx, load_bms_excel};
 use crate::history::HistoryRing;
+use crate::modbus_sim::ModbusSimHandle;
 use crate::model::{
     BmsPointTable, ConnState, DecodedFrame, LogFilter, SerialDataBits, SerialParity, SerialStopBits,
     SourceConfig,
@@ -72,8 +73,10 @@ pub enum EditField {
     SlaveId,
     PollMs,
     TimeoutMs,
-    /// 波形时间轴窗口拍数（可直接输入任意正整数，不限制预设）
+    /// 波形坐标轴周期（秒，可直接输入任意正整数）
     WaveWindow,
+    /// 回放 Modbus TCP 模拟信号源监听地址（如 127.0.0.1:5201 / 0.0.0.0:5201）
+    SimBindAddr,
     /// 配置引导：第 N 路名称 / 规模 / 寄存器地址
     WizLaneName(usize),
     WizChamberCount(usize),
@@ -190,8 +193,9 @@ pub struct PulseScopeApp {
     pub log_filter: LogFilter,
     pub paused: bool,
     pub allow_live_write: bool,
-    pub wave_window: usize,
-    /// 时间轴窗口输入框文本（编辑态使用；非编辑态显示 wave_window）
+    /// 波形坐标轴周期（秒）
+    pub wave_period_secs: u64,
+    /// 坐标轴周期输入框文本（编辑态使用；非编辑态显示 wave_period_secs）
     pub wave_window_input: String,
     pub wave_expanded: bool,
     pub folded_tracks: BTreeSet<String>,
@@ -251,14 +255,21 @@ pub struct PulseScopeApp {
     pub playback: Option<PlaybackState>,
     pub playback_running: Arc<AtomicBool>,
     pub seek_bar_x_w: Rc<Cell<(f32, f32)>>,
+    // 回放 Modbus TCP 模拟信号源（极简地址框 + 单开关）
+    pub sim_bind_input: String,
+    pub sim_server: Option<ModbusSimHandle>,
 }
 
 const BAUD_RATES: [u32; 6] = [4800, 9600, 19200, 38400, 57600, 115200];
 
-/// 解析时间轴窗口拍数输入：接受任意正整数（不限制固定档位/上限）
-pub fn parse_wave_window_input(raw: &str) -> Option<usize> {
-    let n = raw.trim().parse::<usize>().ok()?;
-    if n == 0 { None } else { Some(n) }
+/// 解析波形坐标轴周期（秒）：接受 1..=86400 范围内的正整数秒数
+pub fn parse_wave_period_secs(raw: &str) -> Option<u64> {
+    let n = raw.trim().parse::<u64>().ok()?;
+    if (1..=86_400).contains(&n) {
+        Some(n)
+    } else {
+        None
+    }
 }
 
 impl PulseScopeApp {
@@ -410,7 +421,7 @@ impl PulseScopeApp {
             log_filter: LogFilter::All,
             paused: false,
             allow_live_write: false,
-            wave_window: 120,
+            wave_period_secs: 30,
             wave_window_input: String::new(),
             wave_expanded: false,
             folded_tracks: BTreeSet::new(),
@@ -457,6 +468,8 @@ impl PulseScopeApp {
             playback: None,
             playback_running,
             seek_bar_x_w: Rc::new(Cell::new((0.0, 400.0))),
+            sim_bind_input: "127.0.0.1:5201".to_string(),
+            sim_server: None,
         };
         let _ = app.cmd_tx.send(PollerCmd::SetRawScan(Some((
             RAW_SCAN_START,
@@ -526,7 +539,7 @@ impl PulseScopeApp {
         if ev.keystroke.key.as_str() == "escape" {
             if self.editing_field.is_some() {
                 if self.editing_field == Some(EditField::WaveWindow) {
-                    self.wave_window_input = self.wave_window.to_string();
+                    self.wave_window_input = self.wave_period_secs.to_string();
                 }
                 self.editing_field = None;
             } else if self.show_wizard_modal {
@@ -631,7 +644,9 @@ impl PulseScopeApp {
                     continue;
                 }
                 let allowed = match field {
-                    EditField::TcpHost => c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':',
+                    EditField::TcpHost | EditField::SimBindAddr => {
+                        c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':'
+                    }
                     EditField::RtuPort => {
                         c.is_ascii_alphanumeric() || c == '/' || c == '\\' || c == '-' || c == '_' || c == '.'
                     }
@@ -654,7 +669,7 @@ impl PulseScopeApp {
                     EditField::WizLaneName(_) | EditField::WizAnalogName(_) => !c.is_control(),
                 };
                 if allowed {
-                    let max_len = if field == EditField::WaveWindow { 9 } else { 48 };
+                    let max_len = if field == EditField::WaveWindow { 5 } else { 48 };
                     if let Some(target) = self.field_mut(field) {
                         if target.len() < max_len {
                             target.push(c);
@@ -764,6 +779,7 @@ impl PulseScopeApp {
             EditField::PollMs => Some(&mut self.poll_ms_str),
             EditField::TimeoutMs => Some(&mut self.timeout_ms_str),
             EditField::WaveWindow => Some(&mut self.wave_window_input),
+            EditField::SimBindAddr => Some(&mut self.sim_bind_input),
             EditField::WizLaneName(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.name),
             EditField::WizChamberCount(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.chamber_count),
             EditField::WizValveCount(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.valve_count),
@@ -793,6 +809,7 @@ impl PulseScopeApp {
             EditField::PollMs => Some(&self.poll_ms_str),
             EditField::TimeoutMs => Some(&self.timeout_ms_str),
             EditField::WaveWindow => Some(&self.wave_window_input),
+            EditField::SimBindAddr => Some(&self.sim_bind_input),
             EditField::WizLaneName(i) => self.wizard_profile.lanes.get(i).map(|l| l.name.as_str()),
             EditField::WizChamberCount(i) => self.wizard_profile.lanes.get(i).map(|l| l.chamber_count.as_str()),
             EditField::WizValveCount(i) => self.wizard_profile.lanes.get(i).map(|l| l.valve_count.as_str()),
@@ -1286,31 +1303,50 @@ impl PulseScopeApp {
         cx.notify();
     }
 
-    /// 进入时间轴窗口拍数编辑态（预填当前值）
+    fn active_poll_ms(&self) -> u64 {
+        if let Some(pb) = self.playback.as_ref() {
+            pb.session.header.poll_ms.max(50)
+        } else {
+            self.poll_ms_str
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(200)
+                .max(50)
+        }
+    }
+
+    fn frames_needed_for_period(&self) -> usize {
+        let poll_ms = self.active_poll_ms();
+        let period_ms = self.wave_period_secs.max(1).saturating_mul(1000);
+        ((period_ms / poll_ms).max(60) as usize).saturating_add(16)
+    }
+
+    /// 进入坐标轴周期（秒）编辑态（预填当前值）
     pub fn begin_wave_window_edit(&mut self, cx: &mut Context<Self>) {
-        self.wave_window_input = self.wave_window.to_string();
+        self.wave_window_input = self.wave_period_secs.to_string();
         self.editing_field = Some(EditField::WaveWindow);
         self.hover_sample = None;
         cx.notify();
     }
 
-    /// 按输入框当前文本即时应用任意正整数拍数，并按需扩大历史采样环容量（不做固定预设限制）
+    /// 按输入框当前文本即时应用坐标轴周期（秒），并按需扩大历史采样环容量
     pub fn apply_wave_window_input(&mut self) {
-        let Some(n) = parse_wave_window_input(&self.wave_window_input) else {
+        let Some(secs) = parse_wave_period_secs(&self.wave_window_input) else {
             return;
         };
-        if n == self.wave_window {
+        if secs == self.wave_period_secs {
             return;
         }
-        self.wave_window = n;
-        self.history.ensure_frame_capacity(n);
+        self.wave_period_secs = secs;
+        let needed = self.frames_needed_for_period();
+        self.history.ensure_frame_capacity(needed);
         self.hover_sample = None;
     }
 
-    /// 结束时间轴编辑：非法/空输入回退到当前有效窗口值
+    /// 结束坐标轴周期编辑：非法/空输入回退到当前有效周期值
     pub fn finish_wave_window_edit(&mut self) {
         self.apply_wave_window_input();
-        self.wave_window_input = self.wave_window.to_string();
+        self.wave_window_input = self.wave_period_secs.to_string();
     }
 
     pub fn toggle_wave_expand(&mut self, cx: &mut Context<Self>) {
@@ -1381,6 +1417,73 @@ impl PulseScopeApp {
             self.probe_frame.as_ref(),
             pb_label.as_deref(),
         );
+        self.sync_sim_server();
+    }
+
+    fn current_playback_regs(&self) -> crate::model::RegisterMap {
+        if let Some(f) = self.probe_frame.as_ref() {
+            return f.registers.clone();
+        }
+        if let Some(f) = self.history.latest() {
+            return f.registers.clone();
+        }
+        if let Some(pb) = self.playback.as_ref() {
+            if !pb.session.is_empty() {
+                return pb.session.regs_at(pb.cursor);
+            }
+        }
+        crate::model::RegisterMap::new()
+    }
+
+    fn sync_sim_server(&self) {
+        if let Some(sim) = self.sim_server.as_ref() {
+            let regs = self.current_playback_regs();
+            sim.update_regs(&regs);
+        }
+    }
+
+    fn stop_sim_server(&mut self) {
+        if let Some(mut sim) = self.sim_server.take() {
+            let addr = sim.bind_addr().to_string();
+            sim.stop();
+            self.status_line = format!("已停止 Modbus TCP 模拟源 ({})", addr);
+        }
+    }
+
+    pub fn toggle_sim_server(&mut self, cx: &mut Context<Self>) {
+        if !self.is_playback() {
+            self.status_line = "仅回放模式下支持开启模拟信号源".into();
+            cx.notify();
+            return;
+        }
+        if self.sim_server.is_some() {
+            self.stop_sim_server();
+            cx.notify();
+            return;
+        }
+        if self.editing_field == Some(EditField::SimBindAddr) {
+            self.editing_field = None;
+        }
+        let bind = self.sim_bind_input.trim().to_string();
+        if bind.is_empty() {
+            self.status_line = "请输入有效的模拟监听地址（例如 127.0.0.1:5201）".into();
+            cx.notify();
+            return;
+        }
+        let regs = self.current_playback_regs();
+        match ModbusSimHandle::start(&bind, regs) {
+            Ok(handle) => {
+                self.status_line = format!(
+                    "已启动 Modbus TCP 模拟信号源: {}（外部设备可直连读 FC03）",
+                    handle.bind_addr()
+                );
+                self.sim_server = Some(handle);
+            }
+            Err(err) => {
+                self.status_line = format!("启动模拟源失败: {}", err);
+            }
+        }
+        cx.notify();
     }
 
     pub fn is_playback(&self) -> bool {
@@ -1500,6 +1603,7 @@ impl PulseScopeApp {
 
     pub fn stop_playback(&mut self, cx: &mut Context<Self>) {
         self.playback_running.store(false, Ordering::Relaxed);
+        self.stop_sim_server();
         if let Some(pb) = self.playback.take() {
             self.status_line = format!("已退出回放: {}", pb.file_name);
         }
@@ -1629,9 +1733,16 @@ impl PulseScopeApp {
             pb.dragging_seek = false;
             pb.last_wall_tick = Instant::now();
             pb.accum_ms = 0.0;
-            let cap = self.history.max_frames.max(self.wave_window);
+            let warmup_ms = self
+                .wave_period_secs
+                .max(1)
+                .saturating_mul(1000)
+                .max(PLAYBACK_WARMUP_MS);
+            let needed = ((warmup_ms / pb.session.header.poll_ms.max(50)).max(60) as usize)
+                .saturating_add(16);
+            let cap = self.history.max_frames.max(needed);
             self.history.ensure_frame_capacity(cap);
-            let win = pb.session.window_by_duration(target, PLAYBACK_WARMUP_MS, cap);
+            let win = pb.session.window_by_duration(target, warmup_ms, cap);
             let tss: Vec<String> = win.iter().map(|(fi, _, _)| pb.session.timestamp_at(*fi)).collect();
             (target, win, tss)
         };
@@ -2594,6 +2705,69 @@ impl Render for PulseScopeApp {
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx))),
                     );
                 }
+                if is_playback {
+                    let sim_on = self.sim_server.is_some();
+                    let sim_clients = self
+                        .sim_server
+                        .as_ref()
+                        .map(|s| s.client_count())
+                        .unwrap_or(0);
+                    let editing_sim = self.editing_field == Some(EditField::SimBindAddr);
+                    let addr_display = if editing_sim {
+                        format!("{}|", self.sim_bind_input)
+                    } else {
+                        self.sim_bind_input.clone()
+                    };
+                    let mut addr_box = div()
+                        .id("top-sim-addr")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(0x0b1221))
+                        .border_1()
+                        .border_color(if editing_sim {
+                            rgb(0x38bdf8)
+                        } else if sim_on {
+                            rgb(0x065f46)
+                        } else {
+                            rgb(0x334155)
+                        })
+                        .text_xs()
+                        .text_color(if sim_on {
+                            rgb(0x6ee7b7)
+                        } else {
+                            rgb(0xcbd5e1)
+                        })
+                        .child(addr_display);
+                    if !sim_on {
+                        addr_box = addr_box.cursor_pointer().on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.editing_field = Some(EditField::SimBindAddr);
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            },
+                        ));
+                    }
+                    right_tools = right_tools.child(addr_box).child(
+                        dark_btn(
+                            "top-sim-toggle",
+                            if sim_on {
+                                format!("● 模拟源:开 ({}连)", sim_clients)
+                            } else {
+                                "模拟源:关".to_string()
+                            },
+                            if sim_on {
+                                BtnStyle::Success
+                            } else {
+                                BtnStyle::Normal
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sim_server(cx))),
+                    );
+                }
                 right_tools = right_tools.child(
                     dark_btn(
                         "top-playback-btn",
@@ -2651,7 +2825,7 @@ impl Render for PulseScopeApp {
                 &self.history,
                 render_table,
                 active_frame.as_ref(),
-                self.wave_window,
+                self.wave_period_secs,
                 self.editing_field == Some(EditField::WaveWindow),
                 &self.wave_window_input,
                 self.wave_expanded,
@@ -2765,19 +2939,20 @@ impl Render for PulseScopeApp {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_wave_window_input;
+    use super::parse_wave_period_secs;
     use crate::history::HistoryRing;
 
     #[test]
-    fn test_wave_window_accepts_any_positive_integer() {
-        assert_eq!(parse_wave_window_input("1"), Some(1));
-        assert_eq!(parse_wave_window_input("45"), Some(45));
-        assert_eq!(parse_wave_window_input(" 500 "), Some(500));
-        assert_eq!(parse_wave_window_input("100000"), Some(100000));
-        assert_eq!(parse_wave_window_input("0"), None);
-        assert_eq!(parse_wave_window_input(""), None);
-        assert_eq!(parse_wave_window_input("abc"), None);
-        assert_eq!(parse_wave_window_input("-5"), None);
+    fn test_wave_period_secs_accepts_valid_positive_seconds() {
+        assert_eq!(parse_wave_period_secs("1"), Some(1));
+        assert_eq!(parse_wave_period_secs("30"), Some(30));
+        assert_eq!(parse_wave_period_secs(" 300 "), Some(300));
+        assert_eq!(parse_wave_period_secs("86400"), Some(86400));
+        assert_eq!(parse_wave_period_secs("86401"), None);
+        assert_eq!(parse_wave_period_secs("0"), None);
+        assert_eq!(parse_wave_period_secs(""), None);
+        assert_eq!(parse_wave_period_secs("abc"), None);
+        assert_eq!(parse_wave_period_secs("-5"), None);
     }
 
     #[test]

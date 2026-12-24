@@ -38,6 +38,7 @@ Headless / scripted startup flags (CLI overrides env):
 - `src/excel.rs` — BMS Excel parser (`parse_address_cell`, `parse_bms_matrix`), template exporter, and FC03 range coalescing (`coalesce_read_ranges`).
 - `src/wizard.rs` — Unified 3-step configuration core (`WizardProfile`, `bitmap_at`, dictionary prefill & `from_point_table`, `to_point_table`, Save As `.xlsx` / zero-dep `.json`).
 - `src/poller.rs` — Async Tokio Modbus TCP/RTU poller + gated FC06 live write.
+- `src/modbus_sim.rs` — Zero-dep local Modbus TCP slave server exposing live `.psrec` playback registers (FC03/FC04 + silent FC06/FC16 ack) to external commissioning devices.
 - `src/recorder.rs` — `.psrec` recording session (`RecWriter` streaming keyframe+delta JSONL, `RecSession` random-access replay, point-table snapshot persistence via serde).
 - `src/decoder.rs` — Register-to-frame decoder (`decode_frame`, `preview_frame`), per-group polarity & multi-chamber fidelity.
 - `src/history.rs` — Ring buffer, edge-triggered event log, per-group `TimingStats`, action/limit mismatch debounce, `fmt_duration_ms(Option<u64>)`.

@@ -507,11 +507,149 @@ fn track_heights(tracks: &[TrackDef], frames: &[DecodedFrame], plot_h: f32) -> V
 }
 
 /// 在波形画布上方用绝对像素坐标渲染总线块居中文字标签（箱#11 / #11），与 paint_tracks 几何完全一致
+
+/// 波形实时时间轴坐标映射：将样本按真实 `sample_ms` 线性映射到右侧对齐的 `[t_end - period_ms, t_end]` 窗口内。
+#[derive(Clone, Copy, Debug)]
+struct TimeAxisLayout {
+    t_start_ms: f64,
+    period_ms: f64,
+    fallback_step_ms: f64,
+}
+
+impl TimeAxisLayout {
+    fn from_frames(frames: &[DecodedFrame], period_secs: u64) -> Self {
+        let period_ms = (period_secs.max(1) as f64) * 1000.0;
+        let fallback_step_ms = estimate_step_ms(frames);
+        let t_end_ms = frames
+            .last()
+            .map(|f| f.sample_ms as f64 + fallback_step_ms)
+            .unwrap_or(period_ms);
+        Self {
+            t_start_ms: t_end_ms - period_ms,
+            period_ms,
+            fallback_step_ms,
+        }
+    }
+
+    fn span_px(&self, frames: &[DecodedFrame], start_idx: usize, end_idx: usize, plot_w: f32) -> (f32, f32) {
+        if frames.is_empty() || start_idx >= frames.len() || end_idx <= start_idx {
+            return (0.0, 0.0);
+        }
+        let t0 = frames[start_idx].sample_ms as f64;
+        let last_i = (end_idx - 1).min(frames.len() - 1);
+        let t_last = frames[last_i].sample_ms as f64;
+        let t1 = frames
+            .get(end_idx)
+            .map(|f| (f.sample_ms as f64).min(t_last + self.fallback_step_ms * 3.0))
+            .unwrap_or(t_last + self.fallback_step_ms);
+        let x0 = (((t0 - self.t_start_ms) / self.period_ms).clamp(0.0, 1.0) as f32) * plot_w;
+        let x1 = (((t1 - self.t_start_ms) / self.period_ms).clamp(0.0, 1.0) as f32) * plot_w;
+        (x0, (x1 - x0).max(1.5))
+    }
+
+    fn sample_px(&self, frames: &[DecodedFrame], idx: usize, plot_w: f32) -> (f32, f32) {
+        self.span_px(frames, idx, idx + 1, plot_w)
+    }
+}
+
+fn find_nearest_sample_at_x(
+    axis: TimeAxisLayout,
+    sample_ms: &[u64],
+    rel_x: f32,
+    plot_w: f32,
+) -> Option<usize> {
+    if sample_ms.is_empty() || plot_w <= 1.0 {
+        return None;
+    }
+    let frac = (rel_x / plot_w).clamp(0.0, 1.0) as f64;
+    let target_ms = axis.t_start_ms + frac * axis.period_ms;
+    if target_ms < sample_ms[0] as f64 - axis.fallback_step_ms * 0.5 {
+        return None;
+    }
+    let mut best_idx = 0usize;
+    let mut best_dist = f64::MAX;
+    for (i, &ms) in sample_ms.iter().enumerate() {
+        let d = (ms as f64 - target_ms).abs();
+        if d < best_dist {
+            best_dist = d;
+            best_idx = i;
+        }
+    }
+    Some(best_idx)
+}
+
+fn estimate_step_ms(frames: &[DecodedFrame]) -> f64 {
+    if frames.len() < 2 {
+        return 200.0;
+    }
+    let mut diffs: Vec<u64> = frames
+        .windows(2)
+        .filter_map(|w| {
+            let d = w[1].sample_ms.saturating_sub(w[0].sample_ms);
+            (d > 0 && d <= 5_000).then_some(d)
+        })
+        .collect();
+    if diffs.is_empty() {
+        return 200.0;
+    }
+    diffs.sort_unstable();
+    (diffs[diffs.len() / 2] as f64).clamp(50.0, 2000.0)
+}
+
+pub(crate) fn parse_hms_ms(ts: &str) -> Option<i64> {
+    let trimmed = ts.trim();
+    let (hms, ms_part) = match trimmed.split_once('.') {
+        Some((l, r)) => (l, r),
+        None => (trimmed, "0"),
+    };
+    let mut parts = hms.split(':');
+    let h: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let s: i64 = parts.next()?.parse().ok()?;
+    if !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&s) {
+        return None;
+    }
+    let ms: i64 = ms_part.get(..3).unwrap_or(ms_part).parse().unwrap_or(0);
+    Some(((h * 3600 + m * 60 + s) * 1000) + ms.clamp(0, 999))
+}
+
+pub(crate) fn format_hms_from_day_ms(day_ms: i64) -> String {
+    const DAY_MS: i64 = 86_400_000;
+    let wrapped = day_ms.rem_euclid(DAY_MS);
+    let total_secs = wrapped / 1000;
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    format!("{:02}:{:02}:{:02}", h, m, s)
+}
+
+pub(crate) fn build_realtime_axis_ticks(
+    latest_ts: Option<&str>,
+    period_secs: u64,
+    tick_count: usize,
+) -> Vec<String> {
+    let count = tick_count.max(2);
+    let end_ms = latest_ts
+        .and_then(parse_hms_ms)
+        .unwrap_or_else(|| {
+            let now_str = chrono::Local::now().format("%H:%M:%S.%3f").to_string();
+            parse_hms_ms(&now_str).unwrap_or(0)
+        });
+    let period_ms = (period_secs.max(1) as i64) * 1000;
+    (0..count)
+        .map(|i| {
+            let frac = i as f64 / (count - 1) as f64;
+            let offset = ((1.0 - frac) * period_ms as f64).round() as i64;
+            format_hms_from_day_ms(end_ms - offset)
+        })
+        .collect()
+}
+
 fn build_bus_label_overlay(
     tracks: &[TrackDef],
     frames: &[DecodedFrame],
     table: &BmsPointTable,
-    slots: usize,
+    period_secs: u64,
     plot_w: f32,
     plot_h: f32,
 ) -> impl IntoElement + use<> {
@@ -526,8 +664,7 @@ fn build_bus_label_overlay(
         return overlay;
     }
 
-    let step_x = plot_w / slots.max(1) as f32;
-    let start_slot = slots.saturating_sub(frames.len());
+    let axis = TimeAxisLayout::from_frames(frames, period_secs);
     let gap = 4.0f32;
     let heights = track_heights(tracks, frames, plot_h);
 
@@ -564,8 +701,8 @@ fn build_bus_label_overlay(
                     idx += 1;
                 }
                 let end = idx;
-                let seg_x = 4.0 + step_x * (start_slot + start) as f32;
-                let seg_w = step_x * (end - start) as f32;
+                let (rel_x, seg_w) = axis.span_px(frames, start, end, plot_w);
+                let seg_x = 4.0 + rel_x;
                 let mismatch = frames
                     .get(start)
                     .and_then(|f| f.groups.get(gi))
@@ -666,8 +803,8 @@ fn build_bus_label_overlay(
             if ch == 0 {
                 continue;
             }
-            let seg_x = 4.0 + step_x * (start_slot + s) as f32;
-            let seg_w = step_x * (e - s) as f32;
+            let (rel_x, seg_w) = axis.span_px(frames, s, e, plot_w);
+            let seg_x = 4.0 + rel_x;
             if seg_w < 4.0 {
                 continue;
             }
@@ -706,7 +843,7 @@ pub fn render_waveform(
     history: &HistoryRing,
     table: &BmsPointTable,
     preview: Option<&DecodedFrame>,
-    window_slots: usize,
+    period_secs: u64,
     window_editing: bool,
     window_input: &str,
     expanded: bool,
@@ -715,9 +852,18 @@ pub fn render_waveform(
     plot_rect: Rc<Cell<(f32, f32, f32)>>,
     cx: &mut Context<PulseScopeApp>,
 ) -> AnyElement {
-    let total = history.frames.len();
-    let skip = total.saturating_sub(window_slots);
-    let visible_frames: Vec<DecodedFrame> = history.frames.iter().skip(skip).cloned().collect();
+    let period_ms = period_secs.max(1).saturating_mul(1000);
+    let visible_frames: Vec<DecodedFrame> = if let Some(last) = history.frames.back() {
+        let cutoff = last.sample_ms.saturating_sub(period_ms);
+        history
+            .frames
+            .iter()
+            .filter(|f| f.sample_ms >= cutoff)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     let schema = visible_frames.last().or(preview);
 
     let all_tracks = build_tracks(table, schema);
@@ -759,13 +905,19 @@ pub fn render_waveform(
         &visible_tracks,
         &visible_frames,
         table,
-        window_slots,
+        period_secs,
         cached_plot_w,
         cached_plot_h,
     );
 
     let show_empty_body = visible_frames.is_empty() && all_tracks.is_empty();
-    let count_for_hover = visible_frames.len();
+    let latest_ts_str = visible_frames.last().map(|f| f.timestamp.clone());
+    let hover_ts_str = hover_sample
+        .and_then(|idx| visible_frames.get(idx))
+        .map(|f| f.timestamp.clone());
+    let axis_ticks = build_realtime_axis_ticks(latest_ts_str.as_deref(), period_secs, 5);
+    let hover_axis = TimeAxisLayout::from_frames(&visible_frames, period_secs);
+    let hover_sample_ms: Vec<u64> = visible_frames.iter().map(|f| f.sample_ms).collect();
     let frames_for_paint = visible_frames;
     let tracks_for_paint = visible_tracks.clone();
     let table_for_paint = table.clone();
@@ -845,11 +997,11 @@ pub fn render_waveform(
         );
     }
 
-    // 时间轴窗口：点击可直接输入任意正整数拍数（不提供固定档位限制）
+    // 坐标轴周期（秒）：点击可直接输入任意正整数秒数
     let win_display = if window_editing {
         format!("{}|", window_input)
     } else {
-        format!("{}拍", window_slots)
+        format!("{}s", period_secs)
     };
     let win_border = if window_editing {
         rgb(0x38bdf8)
@@ -879,7 +1031,7 @@ pub fn render_waveform(
                 .hover(|s| s.bg(rgb(0x131f36)))
                 .tooltip(|window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(
-                        "时间轴窗口拍数：点击直接输入任意正整数（如 30 / 500 / 2000），Enter 确认，Esc 取消",
+                        "坐标轴周期（秒）：点击直接输入任意正整数秒数（如 15 / 30 / 60 / 300），Enter 确认，Esc 取消",
                     )
                     .build(window, cx)
                 })
@@ -892,7 +1044,7 @@ pub fn render_waveform(
                     div()
                         .text_xs()
                         .text_color(rgb(0x64748b))
-                        .child("时间轴"),
+                        .child("坐标轴周期"),
                 )
                 .child(
                     div()
@@ -953,7 +1105,7 @@ pub fn render_waveform(
                         .text_xs()
                         .font_semibold()
                         .truncate()
-                        .child("同步多轨时序波形 (全宽时间轴)"),
+                        .child("同步多轨时序波形 (实时时间轴)"),
                 )
                 .child(controls),
         );
@@ -1133,6 +1285,50 @@ pub fn render_waveform(
         }
     }
 
+    let mut tick_row = div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .min_w(px(0.0))
+        .items_center()
+        .justify_between()
+        .px_1();
+    for tick_label in axis_ticks {
+        tick_row = tick_row.child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x94a3b8))
+                .child(tick_label),
+        );
+    }
+
+    let time_axis_bar = div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .gap_2()
+        .h(px(18.0))
+        .pt_0p5()
+        .border_t_1()
+        .border_color(rgb(0x1e293b))
+        .child(
+            div()
+                .w(px(260.0))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(if hover_ts_str.is_some() {
+                    rgb(0x38bdf8)
+                } else {
+                    rgb(0x64748b)
+                })
+                .child(match hover_ts_str {
+                    Some(ts) => format!("悬停 {}", ts),
+                    None => "实时时间轴".to_string(),
+                }),
+        )
+        .child(tick_row);
+
     panel
         .child(
             div()
@@ -1143,56 +1339,51 @@ pub fn render_waveform(
                 .min_h(px(0.0))
                 .gap_2()
                 .child(label_col)
-            .child(
-                div()
-                    .id("wave-canvas-wrap")
-                    .relative()
-                    .flex()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .h_full()
-                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
-                        if count_for_hover == 0 {
-                            return;
-                        }
-                        let (px_x, px_w, _) = plot_rect_for_move.get();
-                        if px_w <= 1.0 {
-                            return;
-                        }
-                        let rel_x = (f32::from(ev.position.x) - px_x).clamp(0.0, px_w);
-                        let slot = ((rel_x / px_w) * window_slots as f32).floor() as usize;
-                        let start_slot = window_slots.saturating_sub(count_for_hover);
-                        if slot >= start_slot {
-                            let idx = (slot - start_slot).min(count_for_hover - 1);
-                            this.hover_sample = Some(idx);
-                        } else {
-                            this.hover_sample = None;
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        canvas(
-                            move |_bounds, _window, _cx| frames_for_paint.clone(),
-                            move |bounds, frames, window, _cx| {
-                                paint_tracks(
-                                    bounds,
-                                    &frames,
-                                    &table_for_paint,
-                                    &tracks_for_paint,
-                                    window_slots,
-                                    hover_sample,
-                                    &plot_rect_for_paint,
-                                    window,
-                                );
-                            },
+                .child(
+                    div()
+                        .id("wave-canvas-wrap")
+                        .relative()
+                        .flex()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h_full()
+                        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
+                            if hover_sample_ms.is_empty() {
+                                return;
+                            }
+                            let (px_x, px_w, _) = plot_rect_for_move.get();
+                            if px_w <= 1.0 {
+                                return;
+                            }
+                            let rel_x = (f32::from(ev.position.x) - px_x).clamp(0.0, px_w);
+                            this.hover_sample =
+                                find_nearest_sample_at_x(hover_axis, &hover_sample_ms, rel_x, px_w);
+                            cx.notify();
+                        }))
+                        .child(
+                            canvas(
+                                move |_bounds, _window, _cx| frames_for_paint.clone(),
+                                move |bounds, frames, window, _cx| {
+                                    paint_tracks(
+                                        bounds,
+                                        &frames,
+                                        &table_for_paint,
+                                        &tracks_for_paint,
+                                        period_secs,
+                                        hover_sample,
+                                        &plot_rect_for_paint,
+                                        window,
+                                    );
+                                },
+                            )
+                            .w_full()
+                            .h_full(),
                         )
-                        .w_full()
-                        .h_full(),
-                    )
-                    .child(bus_overlay),
-            ),
-    )
-    .into_any_element()
+                        .child(bus_overlay),
+                ),
+        )
+        .child(time_axis_bar)
+        .into_any_element()
 }
 
 /// 空波形状态占位图标（脉冲波形）
@@ -1303,7 +1494,7 @@ fn paint_tracks(
     frames: &[DecodedFrame],
     table: &BmsPointTable,
     tracks: &[TrackDef],
-    slots: usize,
+    period_secs: u64,
     hover_sample: Option<usize>,
     plot_rect: &Cell<(f32, f32, f32)>,
     window: &mut Window,
@@ -1317,8 +1508,8 @@ fn paint_tracks(
         return;
     }
 
-    let step_x = plot_w / slots.max(1) as f32;
-    let start_slot = slots.saturating_sub(frames.len());
+    let axis = TimeAxisLayout::from_frames(frames, period_secs);
+    let plot_w_f = f32::from(plot_w);
     let heights = track_heights(tracks, frames, f32::from(bounds.size.height));
 
     let gap = px(4.0);
@@ -1351,8 +1542,7 @@ fn paint_tracks(
                     cur_y,
                     plot_w,
                     track_h,
-                    step_x,
-                    start_slot,
+                    &axis,
                     frames,
                     |f| f.analogs.get(ai).map(|a| a.val as f32).unwrap_or(0.0),
                     min_v,
@@ -1362,7 +1552,7 @@ fn paint_tracks(
             }
             TrackKind::GlobalCoilOn => {
                 paint_digital_track(
-                    window, plot_x, cur_y, plot_w, track_h, step_x, start_slot, frames,
+                    window, plot_x, cur_y, plot_w, track_h, &axis, frames,
                     |f| {
                         let (on_ch, _, _, conf) =
                             eval_global_pair(&table.poppet_coil_on, &table.poppet_coil_off, f);
@@ -1378,7 +1568,7 @@ fn paint_tracks(
             }
             TrackKind::GlobalCoilOff => {
                 paint_digital_track(
-                    window, plot_x, cur_y, plot_w, track_h, step_x, start_slot, frames,
+                    window, plot_x, cur_y, plot_w, track_h, &axis, frames,
                     |f| {
                         let (_, all_off, _, conf) =
                             eval_global_pair(&table.poppet_coil_on, &table.poppet_coil_off, f);
@@ -1394,7 +1584,7 @@ fn paint_tracks(
             }
             TrackKind::GlobalLimitClose => {
                 paint_digital_track(
-                    window, plot_x, cur_y, plot_w, track_h, step_x, start_slot, frames,
+                    window, plot_x, cur_y, plot_w, track_h, &axis, frames,
                     |f| {
                         let (close_ch, _, _, conf) = eval_global_pair(
                             &table.poppet_limit_close,
@@ -1413,7 +1603,7 @@ fn paint_tracks(
             }
             TrackKind::GlobalLimitOpen => {
                 paint_digital_track(
-                    window, plot_x, cur_y, plot_w, track_h, step_x, start_slot, frames,
+                    window, plot_x, cur_y, plot_w, track_h, &axis, frames,
                     |f| {
                         let (_, all_open, _, conf) = eval_global_pair(
                             &table.poppet_limit_close,
@@ -1432,7 +1622,7 @@ fn paint_tracks(
             }
             TrackKind::GroupCoilOn(gi) => {
                 paint_digital_track(
-                    window, plot_x, cur_y, plot_w, track_h, step_x, start_slot, frames,
+                    window, plot_x, cur_y, plot_w, track_h, &axis, frames,
                     |f| {
                         f.groups.get(gi).and_then(|g| {
                             if g.coil_conflict {
@@ -1448,7 +1638,7 @@ fn paint_tracks(
             }
             TrackKind::GroupCoilOff(gi) => {
                 paint_digital_track(
-                    window, plot_x, cur_y, plot_w, track_h, step_x, start_slot, frames,
+                    window, plot_x, cur_y, plot_w, track_h, &axis, frames,
                     |f| {
                         f.groups.get(gi).and_then(|g| {
                             if g.coil_conflict {
@@ -1464,7 +1654,7 @@ fn paint_tracks(
             }
             TrackKind::GroupLimitClose(gi) => {
                 paint_digital_track(
-                    window, plot_x, cur_y, plot_w, track_h, step_x, start_slot, frames,
+                    window, plot_x, cur_y, plot_w, track_h, &axis, frames,
                     |f| {
                         f.groups.get(gi).and_then(|g| {
                             if g.limit_conflict {
@@ -1480,7 +1670,7 @@ fn paint_tracks(
             }
             TrackKind::GroupLimitOpen(gi) => {
                 paint_digital_track(
-                    window, plot_x, cur_y, plot_w, track_h, step_x, start_slot, frames,
+                    window, plot_x, cur_y, plot_w, track_h, &axis, frames,
                     |f| {
                         f.groups.get(gi).and_then(|g| {
                             if g.limit_conflict {
@@ -1496,7 +1686,7 @@ fn paint_tracks(
             }
             TrackKind::GroupCmdDown(gi) => {
                 paint_digital_track(
-                    window, plot_x, cur_y, plot_w, track_h, step_x, start_slot, frames,
+                    window, plot_x, cur_y, plot_w, track_h, &axis, frames,
                     |f| {
                         f.groups.get(gi).and_then(|g| {
                             if g.cmd_down_ch > 0 {
@@ -1510,7 +1700,7 @@ fn paint_tracks(
             }
             TrackKind::GroupCmdUp(gi) => {
                 paint_digital_track(
-                    window, plot_x, cur_y, plot_w, track_h, step_x, start_slot, frames,
+                    window, plot_x, cur_y, plot_w, track_h, &axis, frames,
                     |f| {
                         f.groups.get(gi).and_then(|g| {
                             if g.cmd_up_ch > 0 {
@@ -1531,8 +1721,9 @@ fn paint_tracks(
                 let mut prev_ch = 0u16;
                 for (idx, f) in frames.iter().enumerate() {
                     let ch = f.groups.get(gi).map(|g| g.active_ch_num).unwrap_or(0);
-                    let x = plot_x + step_x * (start_slot + idx) as f32;
-                    let w = step_x + px(0.6);
+                    let (rel_x, raw_w) = axis.sample_px(frames, idx, plot_w_f);
+                    let x = plot_x + px(rel_x);
+                    let w = px(raw_w + 0.6);
                     if ch > 0 {
                         let (bg_hex, top_hex) =
                             CHAMBER_BUS_PALETTE[((ch - 1) as usize) % CHAMBER_BUS_PALETTE.len()];
@@ -1614,9 +1805,10 @@ fn paint_tracks(
                     } else {
                         rgb(0x38bdf8)
                     };
-                    let x = plot_x + step_x * (start_slot + start) as f32;
-                    // 整拍宽度 + 0.5px 重叠：相邻区段无间隙拼接，切换处自然连在一起
-                    let run_w = (step_x * (end - start) as f32 + px(0.5)).max(px(1.5));
+                    let (rel_x, raw_w) = axis.span_px(frames, start, end, plot_w_f);
+                    let x = plot_x + px(rel_x);
+                    // 相邻区段 + 0.5px 重叠：无间隙拼接，切换处自然连在一起
+                    let run_w = px(raw_w + 0.5).max(px(1.5));
                     let draw_vals = pulse_stack_order(&vals);
                     let n = draw_vals.len();
                     // 块圆角：仅顶部两角圆角，底部贴轨底保持平直
@@ -1676,9 +1868,18 @@ fn paint_tracks(
         cur_y += track_h + gap;
     }
 
+    for frac in [0.25f32, 0.5f32, 0.75f32] {
+        let gx = plot_x + px(plot_w_f * frac);
+        window.paint_quad(fill(
+            Bounds::new(point(gx, bounds.origin.y), size(px(1.0), bounds.size.height)),
+            rgba(0x33415544),
+        ));
+    }
+
     if let Some(h_idx) = hover_sample {
         if h_idx < frames.len() {
-            let hx = plot_x + step_x * (start_slot + h_idx) as f32 + step_x * 0.5;
+            let (rel_x, raw_w) = axis.sample_px(frames, h_idx, plot_w_f);
+            let hx = plot_x + px(rel_x + raw_w * 0.5);
             window.paint_quad(fill(
                 Bounds::new(point(hx, bounds.origin.y), size(px(1.0), bounds.size.height)),
                 rgba(0xe2e8f0aa),
@@ -1694,8 +1895,7 @@ fn paint_analog(
     y0: Pixels,
     w: Pixels,
     h: Pixels,
-    step_x: Pixels,
-    start_slot: usize,
+    axis: &TimeAxisLayout,
     frames: &[DecodedFrame],
     extract: impl Fn(&DecodedFrame) -> f32,
     min_v: f32,
@@ -1707,11 +1907,13 @@ fn paint_analog(
         return;
     }
     let span = (max_v - min_v).max(1.0);
+    let plot_w_f = f32::from(w);
     let mut path = PathBuilder::stroke(px(1.8));
     for (idx, f) in frames.iter().enumerate() {
         let v = extract(f);
         let norm = ((v - min_v) / span).clamp(0.0, 1.0);
-        let x = x0 + step_x * (start_slot + idx) as f32;
+        let (rel_x, raw_w) = axis.sample_px(frames, idx, plot_w_f);
+        let x = x0 + px(rel_x + raw_w * 0.5);
         let y = y0 + h - px(3.0) - (h - px(6.0)) * norm;
         if idx == 0 {
             path.move_to(point(x, y));
@@ -1731,28 +1933,30 @@ fn paint_digital_track(
     y0: Pixels,
     w: Pixels,
     h: Pixels,
-    step_x: Pixels,
-    start_slot: usize,
+    axis: &TimeAxisLayout,
     frames: &[DecodedFrame],
     state_color: impl Fn(&DecodedFrame) -> Option<(Rgba, Rgba)>,
 ) {
     window.paint_quad(fill(Bounds::new(point(x0, y0), size(w, h)), rgb(0x0f172a)));
+    let plot_w_f = f32::from(w);
     for (idx, f) in frames.iter().enumerate() {
-        let x = x0 + step_x * (start_slot + idx) as f32;
+        let (rel_x, raw_w) = axis.sample_px(frames, idx, plot_w_f);
+        let x = x0 + px(rel_x);
+        let bar_w = px(raw_w + 0.5);
         if let Some((fill_c, top_c)) = state_color(f) {
             window.paint_quad(fill(
-                Bounds::new(point(x, y0 + px(3.0)), size(step_x + px(0.5), h - px(6.0))),
+                Bounds::new(point(x, y0 + px(3.0)), size(bar_w, h - px(6.0))),
                 fill_c,
             ));
             window.paint_quad(fill(
-                Bounds::new(point(x, y0 + px(3.0)), size(step_x + px(0.5), px(2.0))),
+                Bounds::new(point(x, y0 + px(3.0)), size(bar_w, px(2.0))),
                 top_c,
             ));
         } else {
             window.paint_quad(fill(
                 Bounds::new(
                     point(x, y0 + h - px(3.0)),
-                    size(step_x + px(0.5), px(1.5)),
+                    size(bar_w, px(1.5)),
                 ),
                 rgb(0x334155),
             ));
@@ -1799,5 +2003,17 @@ mod tests {
         // 同一块内相邻阀带首尾相接
         let second_top = pulse_band_top(track_h, band_h, 3, 1);
         assert!((second_top - (top3 + band_h)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_realtime_axis_ticks_and_midnight_wrap() {
+        let ticks = super::build_realtime_axis_ticks(Some("18:54:50.250"), 60, 5);
+        assert_eq!(
+            ticks,
+            vec!["18:53:50", "18:54:05", "18:54:20", "18:54:35", "18:54:50"]
+        );
+
+        let wrapped = super::build_realtime_axis_ticks(Some("00:00:10.000"), 30, 3);
+        assert_eq!(wrapped, vec!["23:59:40", "23:59:55", "00:00:10"]);
     }
 }
