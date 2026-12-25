@@ -224,6 +224,12 @@ pub struct PulseScopeApp {
     /// 点表抽屉内已展开逐点编辑的信号分组集合：(lane_idx, slot_kind)
     pub expanded_slots: BTreeSet<(usize, PointSlotKind)>,
     pub log_scroll_handle: ScrollHandle,
+    pub schematic_scroll_handle: ScrollHandle,
+    /// 多轨波形时间轴回看偏移（ms）：0 表示紧跟最新实时帧，>0 表示向左回看历史
+    pub wave_pan_ms: u64,
+    pub wave_dragging: bool,
+    pub wave_drag_start_x: f32,
+    pub wave_drag_start_pan_ms: u64,
     pub show_conn_modal: bool,
     // 方案 B 三步紧凑引导配置弹窗状态与通用点表地址字典
     pub show_wizard_modal: bool,
@@ -306,6 +312,8 @@ impl PulseScopeApp {
         self.view_idx = 0;
         self.history.clear_wave();
         self.hover_sample = None;
+        self.wave_pan_ms = 0;
+        self.wave_dragging = false;
     }
 
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -384,8 +392,24 @@ impl PulseScopeApp {
                             {
                                 // 尚未应用点表时的向导临时探测帧：仅用于第 2 步实时读数，不写入历史曲线
                                 app.probe_frame = Some(frame);
-                            } else if app.history.push_frame(frame) {
-                                app.log_scroll_handle.scroll_to_bottom();
+                            } else {
+                                let prev_last_ms = app.history.frames.back().map(|f| f.sample_ms);
+                                let new_ms = frame.sample_ms;
+                                if app.wave_pan_ms > 0 {
+                                    if let Some(prev_ms) = prev_last_ms {
+                                        let dt = new_ms.saturating_sub(prev_ms);
+                                        app.wave_pan_ms = app.wave_pan_ms.saturating_add(dt);
+                                    }
+                                }
+                                if app.history.push_frame(frame) {
+                                    app.log_scroll_handle.scroll_to_bottom();
+                                }
+                                if app.wave_pan_ms > 0 {
+                                    let max_pan = app.max_wave_pan_ms();
+                                    if app.wave_pan_ms > max_pan {
+                                        app.wave_pan_ms = max_pan;
+                                    }
+                                }
                             }
                             // 向导打开期间持续同步草稿地址（路数/模式/信号类型变化后无需重新输入即可探测）；
                             // sync_wizard_probe 内部按地址集合去重，避免每帧都下发 SetProbeAddrs。
@@ -487,6 +511,11 @@ impl PulseScopeApp {
             raw_reg_show_table_only: false,
             expanded_slots: BTreeSet::new(),
             log_scroll_handle: ScrollHandle::new(),
+            schematic_scroll_handle: ScrollHandle::new(),
+            wave_pan_ms: 0,
+            wave_dragging: false,
+            wave_drag_start_x: 0.0,
+            wave_drag_start_pan_ms: 0,
             show_conn_modal: false,
             show_wizard_modal: false,
             wizard_structure_locked: false,
@@ -1055,6 +1084,11 @@ impl PulseScopeApp {
 
     /// 打开 2 步结构定型引导并定位到指定步骤。
     pub fn open_wizard_at_step(&mut self, step: usize, cx: &mut Context<Self>) {
+        if self.rec_active {
+            self.status_line = "录制进行中，请先停止录制再修改结构或点表配置".into();
+            cx.notify();
+            return;
+        }
         if !self.wizard_structure_locked {
             if let Some(profile) = WizardProfile::from_point_table(&self.table) {
                 self.wizard_profile = profile;
@@ -1461,6 +1495,11 @@ impl PulseScopeApp {
     /// 统一导入外部点表或标准配置（支持 .xlsx / .xls / .json），导入后自动归档到当前项目。
     pub fn import_external_point_file(&mut self, cx: &mut Context<Self>) {
         self.close_all_popovers();
+        if self.rec_active {
+            self.status_line = "录制进行中，请先停止录制再导入外部点表或配置".into();
+            cx.notify();
+            return;
+        }
         let Some(path) = rfd::FileDialog::new()
             .add_filter("点表或标准配置 (.xlsx / .json)", &["xlsx", "xls", "json"])
             .pick_file()
@@ -1574,10 +1613,16 @@ impl PulseScopeApp {
     }
 
     pub fn connect_now(&mut self, cx: &mut Context<Self>) {
+        if self.is_playback() {
+            self.stop_playback(cx);
+        }
         self.editing_field = None;
+        self.close_all_popovers();
         // 先连接设备：不再要求先导入点表。此时连接按无点表状态建立，
         // 连接成功后再随时导入通用点表或在配置引导中编辑应用即可。
         self.show_conn_modal = false;
+        self.wave_pan_ms = 0;
+        self.wave_dragging = false;
         let slave_id = self.slave_id_str.trim().parse::<u8>().unwrap_or(1).max(1);
         let poll_ms = self.poll_ms_str.trim().parse::<u64>().unwrap_or(200).max(50);
         let timeout_ms = self.timeout_ms_str.trim().parse::<u64>().unwrap_or(1500).max(200);
@@ -1632,10 +1677,14 @@ impl PulseScopeApp {
         self.show_conn_modal = false;
         self.probe_frame = None;
         self.rec_active = false;
+        self.paused = false;
+        self.wave_dragging = false;
         if self.table.is_empty() {
             self.history.clear_wave();
             self.hover_sample = None;
+            self.wave_pan_ms = 0;
         }
+        let _ = self.cmd_tx.send(PollerCmd::SetPaused(false));
         let _ = self.cmd_tx.send(PollerCmd::Disconnect);
         self.sync_ai_bridge();
         cx.notify();
@@ -1666,6 +1715,63 @@ impl PulseScopeApp {
     }
 
     /// 进入坐标轴周期（秒）编辑态（预填当前值）
+    /// 多轨波形滚轮缩放：以光标所在时间点为锚点缩放坐标轴周期（5s..=86400s）。
+    pub fn zoom_waveform_at(&mut self, zoom_in: bool, cursor_frac: f32, cx: &mut Context<Self>) {
+        let old_secs = self.wave_period_secs.max(1);
+        let new_secs = if zoom_in {
+            if old_secs <= 10 {
+                old_secs.saturating_sub(1).max(5)
+            } else {
+                ((old_secs as f64) * 0.8).floor().max(5.0) as u64
+            }
+        } else if old_secs < 10 {
+            old_secs + 1
+        } else {
+            ((old_secs as f64) * 1.25).ceil().min(86_400.0) as u64
+        };
+        if new_secs == old_secs {
+            return;
+        }
+        let old_ms = old_secs.saturating_mul(1000) as f64;
+        let new_ms = new_secs.saturating_mul(1000) as f64;
+        let right_weight = (1.0 - cursor_frac.clamp(0.0, 1.0)) as f64;
+        let next_pan = (self.wave_pan_ms as f64 + right_weight * (old_ms - new_ms)).max(0.0) as u64;
+        self.wave_period_secs = new_secs;
+        self.wave_window_input = new_secs.to_string();
+        let poll_ms = match &self.source {
+            SourceConfig::ModbusTcp { poll_ms, .. }
+            | SourceConfig::ModbusRtu { poll_ms, .. } => (*poll_ms).max(50),
+            SourceConfig::Disconnected => self
+                .playback
+                .as_ref()
+                .map(|p| p.session.header.poll_ms.max(50))
+                .unwrap_or(200),
+        };
+        let needed = ((new_secs.saturating_mul(1000) / poll_ms).max(60) as usize).saturating_add(16);
+        self.history.ensure_frame_capacity(needed);
+        self.hover_sample = None;
+        if let Some(cur) = self.playback.as_ref().map(|p| p.cursor) {
+            self.playback_seek_commit(cur, cx);
+            let max_pan = self.max_wave_pan_ms();
+            self.wave_pan_ms = next_pan.min(max_pan);
+            cx.notify();
+            return;
+        }
+        let max_pan = self.max_wave_pan_ms();
+        self.wave_pan_ms = next_pan.min(max_pan);
+        cx.notify();
+    }
+
+    pub fn max_wave_pan_ms(&self) -> u64 {
+        let Some(last) = self.history.frames.back() else {
+            return 0;
+        };
+        let first = self.history.frames.front().map(|f| f.sample_ms).unwrap_or(last.sample_ms);
+        let span = last.sample_ms.saturating_sub(first);
+        let period_ms = self.wave_period_secs.max(1).saturating_mul(1000);
+        span.saturating_sub(period_ms / 10)
+    }
+
     pub fn begin_wave_window_edit(&mut self, cx: &mut Context<Self>) {
         self.wave_window_input = self.wave_period_secs.to_string();
         self.editing_field = Some(EditField::WaveWindow);
@@ -1884,6 +1990,12 @@ impl PulseScopeApp {
     }
 
     pub fn toggle_playback_popover(&mut self, cx: &mut Context<Self>) {
+        if self.source.is_connected_target() || self.rec_active {
+            self.show_playback_popover = false;
+            self.status_line = "请先断开 PLC 连接后再进入回放".into();
+            cx.notify();
+            return;
+        }
         let next = !self.show_playback_popover;
         self.close_all_popovers();
         self.playback_error = None;
@@ -1903,6 +2015,14 @@ impl PulseScopeApp {
 
     pub fn start_new_project(&mut self, cx: &mut Context<Self>) {
         self.close_all_popovers();
+        if self.rec_active {
+            self.status_line = "录制进行中，请先停止录制再新建项目".into();
+            cx.notify();
+            return;
+        }
+        if self.is_playback() {
+            self.stop_playback(cx);
+        }
         self.wizard_profile = WizardProfile::default_single();
         self.wizard_structure_locked = false;
         self.wizard_lane_idx = 0;
@@ -1917,6 +2037,14 @@ impl PulseScopeApp {
 
     pub fn switch_to_project(&mut self, proj: ProjectEntry, cx: &mut Context<Self>) {
         self.close_all_popovers();
+        if self.rec_active {
+            self.status_line = "录制进行中，请先停止录制再切换项目".into();
+            cx.notify();
+            return;
+        }
+        if self.is_playback() {
+            self.stop_playback(cx);
+        }
         let mut cfg_path: Option<PathBuf> = None;
         let mut xlsx_path: Option<PathBuf> = None;
         if let Ok(rd) = std::fs::read_dir(&proj.dir) {
@@ -2096,6 +2224,11 @@ impl PulseScopeApp {
 
     pub fn open_playback_dialog(&mut self, cx: &mut Context<Self>) {
         self.close_all_popovers();
+        if self.source.is_connected_target() || self.rec_active {
+            self.status_line = "请先断开 PLC 连接后再进入回放".into();
+            cx.notify();
+            return;
+        }
         let default_dir = project_dir_for(&self.current_baghouse_name()).join("recordings");
         let mut dialog = rfd::FileDialog::new().add_filter("PulseScope 录制文件", &["psrec"]);
         if default_dir.exists() {
@@ -2112,6 +2245,12 @@ impl PulseScopeApp {
     }
 
     pub fn start_playback_from_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.source.is_connected_target() || self.rec_active {
+            self.show_playback_popover = false;
+            self.status_line = "请先断开 PLC 连接后再进入回放".into();
+            cx.notify();
+            return;
+        }
         let session = match RecSession::load(&path) {
             Ok(s) => s,
             Err(err) => {
@@ -2203,6 +2342,8 @@ impl PulseScopeApp {
         self.probe_frame = None;
         self.history.clear_all();
         self.hover_sample = None;
+        self.wave_pan_ms = 0;
+        self.wave_dragging = false;
         self.sync_ai_bridge();
         cx.notify();
     }
@@ -2342,6 +2483,8 @@ impl PulseScopeApp {
 
         self.history.clear_all();
         self.hover_sample = None;
+        self.wave_pan_ms = 0;
+        self.wave_dragging = false;
 
         if self.table.is_empty() {
             if let Some(((fi, t_ms, regs), ts)) = window.last().zip(timestamps.last()) {
@@ -3258,7 +3401,19 @@ impl PulseScopeApp {
                     )
                     .child(list),
             )
-            .into_any_element()
+                    .children(self.rec_active.then(|| {
+            div()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(rgb(0x3a1c22))
+                .border_1()
+                .border_color(rgb(0x881337))
+                .text_xs()
+                .text_color(rgb(0xfecdd3))
+                .child("录制进行中 · 项目切换与配置修改已锁定")
+        }))
+        .into_any_element()
     }
 
     fn render_playback_popover(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3975,31 +4130,18 @@ impl Render for PulseScopeApp {
                 } else {
                     "● 录制".to_string()
                 };
-                center_zone = center_zone
-                    .child(
-                        dark_btn(
-                            "top-rec-toggle",
-                            rec_label,
-                            if self.rec_active {
-                                BtnStyle::Danger
-                            } else {
-                                BtnStyle::Normal
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx))),
+                center_zone = center_zone.child(
+                    dark_btn(
+                        "top-rec-toggle",
+                        rec_label,
+                        if self.rec_active {
+                            BtnStyle::Danger
+                        } else {
+                            BtnStyle::Normal
+                        },
                     )
-                    .child(
-                        dark_btn(
-                            "top-pause",
-                            if self.paused { "继续" } else { "暂停" },
-                            if self.paused {
-                                BtnStyle::Primary
-                            } else {
-                                BtnStyle::Ghost
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
-                    );
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx))),
+                );
             }
 
             let pb_rect = self.playback_btn_rect.clone();
@@ -4019,7 +4161,31 @@ impl Render for PulseScopeApp {
                         .absolute()
                         .inset_0(),
                     )
-                    .child(
+                    .child(if is_active {
+                        div()
+                            .id("top-playback-btn")
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(0x181a1e))
+                            .border_1()
+                            .border_color(rgb(0x282b32))
+                            .text_xs()
+                            .text_color(rgb(0x525866))
+                            .cursor_not_allowed()
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(
+                                    "请先断开 PLC 连接后再回放",
+                                )
+                                .build(window, cx)
+                            })
+                            .child("▶ 回放 ⌄")
+                            .into_any_element()
+                    } else {
                         dark_btn(
                             "top-playback-btn",
                             "▶ 回放 ⌄",
@@ -4029,8 +4195,9 @@ impl Render for PulseScopeApp {
                                 BtnStyle::Normal
                             },
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_playback_popover(cx))),
-                    ),
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_playback_popover(cx)))
+                        .into_any_element()
+                    }),
             );
         }
 
@@ -4162,6 +4329,7 @@ impl Render for PulseScopeApp {
                 &self.history,
                 &self.status_line,
                 is_active || is_playback,
+                &self.schematic_scroll_handle,
                 cx,
             ));
         }
@@ -4170,6 +4338,10 @@ impl Render for PulseScopeApp {
             render_table,
             active_frame.as_ref(),
             self.wave_period_secs,
+            self.wave_pan_ms,
+            self.wave_dragging,
+            is_active && !is_playback,
+            self.paused,
             self.editing_field == Some(EditField::WaveWindow),
             &self.wave_window_input,
             self.wave_expanded,
@@ -4180,6 +4352,7 @@ impl Render for PulseScopeApp {
         ));
 
         let root_seek_rect = self.seek_bar_x_w.clone();
+        let root_wave_rect = self.wave_plot_x_w.clone();
         let ime_focus = self.focus_handle.clone();
         let ime_entity = cx.entity();
         let ime_active = self.editing_field.is_some();
@@ -4190,6 +4363,28 @@ impl Render for PulseScopeApp {
                 this.handle_key_down(ev, cx);
             }))
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
+                if this.wave_dragging {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.wave_dragging = false;
+                        cx.notify();
+                        return;
+                    }
+                    let (_, px_w, _) = root_wave_rect.get();
+                    if px_w > 1.0 {
+                        let dx = f32::from(ev.position.x) - this.wave_drag_start_x;
+                        let period_ms = this.wave_period_secs.max(1).saturating_mul(1000);
+                        let delta_ms = (dx as f64 / px_w as f64) * (period_ms as f64);
+                        let max_pan = this.max_wave_pan_ms();
+                        let next_pan = (this.wave_drag_start_pan_ms as f64 + delta_ms)
+                            .clamp(0.0, max_pan as f64) as u64;
+                        if next_pan != this.wave_pan_ms {
+                            this.wave_pan_ms = next_pan;
+                            this.hover_sample = None;
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
                 let Some((dragging, total, ready, cur)) = this.playback.as_ref().map(|p| {
                     (
                         p.dragging_seek,
@@ -4222,6 +4417,10 @@ impl Render for PulseScopeApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
+                    if this.wave_dragging {
+                        this.wave_dragging = false;
+                        cx.notify();
+                    }
                     if let Some(cur) = this
                         .playback
                         .as_ref()

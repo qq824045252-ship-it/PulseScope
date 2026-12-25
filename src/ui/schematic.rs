@@ -260,6 +260,8 @@ fn render_timing_strip(
             .flex_col()
             .flex_1()
             .min_w(px(145.0))
+            .h(px(74.0))
+            .overflow_hidden()
             .p_2()
             .rounded_md()
             .bg(rgb(0x131519))
@@ -662,6 +664,7 @@ pub fn render_schematic(
     history: &HistoryRing,
     status_line: &str,
     connected: bool,
+    scroll_handle: &ScrollHandle,
     cx: &mut Context<PulseScopeApp>,
 ) -> AnyElement {
     let timing = &history.timing;
@@ -669,8 +672,17 @@ pub fn render_schematic(
         return render_empty_schematic(status_line, connected, cx).into_any_element();
     };
 
-    // 顶部工艺模拟量 + 提升阀常驻状态栏（线圈与限位严格独立展示）
-    let mut left_vals = div().flex().flex_row().flex_wrap().items_center().gap_3().text_xs();
+    // 顶部工艺模拟量 + 提升阀常驻状态栏（强制单行防换行抖动，线圈与限位严格独立展示）
+    let mut left_vals = div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .items_center()
+        .gap_3()
+        .text_xs();
     if frame.is_preview {
         left_vals = left_vals.child(
             div()
@@ -760,7 +772,8 @@ pub fn render_schematic(
         .min_h(px(0.0))
         .gap_2p5()
         .pt_2()
-        .overflow_y_scroll();
+        .overflow_y_scroll()
+        .track_scroll(scroll_handle);
 
     if !table.group_options.is_empty()
         && table.enabled_groups.len() >= table.group_options.len()
@@ -1125,7 +1138,7 @@ pub fn render_schematic(
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .max_h(px(460.0))
+        .max_h(px(500.0))
         .p_3()
         .rounded_lg()
         .bg(rgb(0x181a1e))

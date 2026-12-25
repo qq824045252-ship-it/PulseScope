@@ -518,11 +518,19 @@ struct TimeAxisLayout {
 
 impl TimeAxisLayout {
     fn from_frames(frames: &[DecodedFrame], period_secs: u64) -> Self {
+        Self::from_window(frames, period_secs, None)
+    }
+
+    fn from_window(frames: &[DecodedFrame], period_secs: u64, view_end_ms: Option<u64>) -> Self {
         let period_ms = (period_secs.max(1) as f64) * 1000.0;
         let fallback_step_ms = estimate_step_ms(frames);
-        let t_end_ms = frames
-            .last()
-            .map(|f| f.sample_ms as f64 + fallback_step_ms)
+        let t_end_ms = view_end_ms
+            .map(|ms| ms as f64 + fallback_step_ms)
+            .or_else(|| {
+                frames
+                    .last()
+                    .map(|f| f.sample_ms as f64 + fallback_step_ms)
+            })
             .unwrap_or(period_ms);
         Self {
             t_start_ms: t_end_ms - period_ms,
@@ -633,13 +641,23 @@ pub(crate) fn build_realtime_axis_ticks(
     period_secs: u64,
     tick_count: usize,
 ) -> Vec<String> {
+    build_realtime_axis_ticks_with_pan(latest_ts, period_secs, 0, tick_count)
+}
+
+pub(crate) fn build_realtime_axis_ticks_with_pan(
+    latest_ts: Option<&str>,
+    period_secs: u64,
+    pan_ms: u64,
+    tick_count: usize,
+) -> Vec<String> {
     let count = tick_count.max(2);
-    let end_ms = latest_ts
+    let base_end_ms = latest_ts
         .and_then(parse_hms_ms)
         .unwrap_or_else(|| {
             let now_str = chrono::Local::now().format("%H:%M:%S.%3f").to_string();
             parse_hms_ms(&now_str).unwrap_or(0)
         });
+    let end_ms = base_end_ms - (pan_ms as i64);
     let period_ms = (period_secs.max(1) as i64) * 1000;
     (0..count)
         .map(|i| {
@@ -655,6 +673,7 @@ fn build_bus_label_overlay(
     frames: &[DecodedFrame],
     table: &BmsPointTable,
     period_secs: u64,
+    view_end_ms: Option<u64>,
     plot_w: f32,
     plot_h: f32,
 ) -> impl IntoElement + use<> {
@@ -669,7 +688,7 @@ fn build_bus_label_overlay(
         return overlay;
     }
 
-    let axis = TimeAxisLayout::from_frames(frames, period_secs);
+    let axis = TimeAxisLayout::from_window(frames, period_secs, view_end_ms);
     let gap = 4.0f32;
     let heights = track_heights(tracks, frames, plot_h);
 
@@ -858,6 +877,10 @@ pub fn render_waveform(
     table: &BmsPointTable,
     preview: Option<&DecodedFrame>,
     period_secs: u64,
+    pan_ms: u64,
+    wave_dragging: bool,
+    can_pause: bool,
+    paused: bool,
     window_editing: bool,
     window_input: &str,
     expanded: bool,
@@ -867,18 +890,31 @@ pub fn render_waveform(
     cx: &mut Context<PulseScopeApp>,
 ) -> AnyElement {
     let period_ms = period_secs.max(1).saturating_mul(1000);
-    let visible_frames: Vec<DecodedFrame> = if let Some(last) = history.frames.back() {
-        let cutoff = last.sample_ms.saturating_sub(period_ms);
+    let latest_sample_ms = history.frames.back().map(|f| f.sample_ms);
+    let oldest_sample_ms = history.frames.front().map(|f| f.sample_ms);
+    let eff_pan_ms = match (oldest_sample_ms, latest_sample_ms) {
+        (Some(first), Some(last)) => {
+            let max_pan = last.saturating_sub(first).saturating_sub(period_ms / 10);
+            pan_ms.min(max_pan)
+        }
+        _ => 0,
+    };
+    let view_end_ms = latest_sample_ms.map(|last| last.saturating_sub(eff_pan_ms));
+    let visible_frames: Vec<DecodedFrame> = if let Some(end_ms) = view_end_ms {
+        let cutoff = end_ms.saturating_sub(period_ms);
         history
             .frames
             .iter()
-            .filter(|f| f.sample_ms >= cutoff)
+            .filter(|f| f.sample_ms >= cutoff && f.sample_ms <= end_ms)
             .cloned()
             .collect()
     } else {
         Vec::new()
     };
-    let schema = visible_frames.last().or(preview);
+    let schema = visible_frames
+        .last()
+        .or_else(|| history.frames.back())
+        .or(preview);
 
     let all_tracks = build_tracks(table, schema);
     let visible_tracks: Vec<TrackDef> = all_tracks
@@ -920,22 +956,26 @@ pub fn render_waveform(
         &visible_frames,
         table,
         period_secs,
+        view_end_ms,
         cached_plot_w,
         cached_plot_h,
     );
 
-    let show_empty_body = visible_frames.is_empty() && all_tracks.is_empty();
-    let latest_ts_str = visible_frames.last().map(|f| f.timestamp.clone());
+    let show_empty_body = history.frames.is_empty() && all_tracks.is_empty();
+    let latest_ts_str = history.frames.back().map(|f| f.timestamp.clone());
     let hover_ts_str = hover_sample
         .and_then(|idx| visible_frames.get(idx))
         .map(|f| f.timestamp.clone());
-    let axis_ticks = build_realtime_axis_ticks(latest_ts_str.as_deref(), period_secs, 5);
-    let hover_axis = TimeAxisLayout::from_frames(&visible_frames, period_secs);
+    let axis_ticks =
+        build_realtime_axis_ticks_with_pan(latest_ts_str.as_deref(), period_secs, eff_pan_ms, 5);
+    let hover_axis = TimeAxisLayout::from_window(&visible_frames, period_secs, view_end_ms);
     let hover_sample_ms: Vec<u64> = visible_frames.iter().map(|f| f.sample_ms).collect();
     let frames_for_paint = visible_frames;
     let tracks_for_paint = visible_tracks.clone();
     let table_for_paint = table.clone();
     let plot_rect_for_paint = plot_rect.clone();
+    let plot_rect_for_wheel = plot_rect.clone();
+    let plot_rect_for_axis_wheel = plot_rect.clone();
     let plot_rect_for_move = plot_rect;
     let visible_count = visible_tracks.len();
 
@@ -1022,6 +1062,32 @@ pub fn render_waveform(
     } else {
         rgb(0xd0d4dc)
     };
+    if eff_pan_ms > 0 {
+        controls = controls.child(
+            dark_btn("wave-back-live", "回实时", BtnStyle::Primary).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.wave_pan_ms = 0;
+                    this.wave_dragging = false;
+                    this.hover_sample = None;
+                    cx.notify();
+                },
+            )),
+        );
+    }
+    if can_pause {
+        controls = controls.child(
+            dark_btn(
+                "wave-pause",
+                if paused { "继续" } else { "暂停" },
+                if paused {
+                    BtnStyle::Primary
+                } else {
+                    BtnStyle::Normal
+                },
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
+        );
+    }
     controls = controls
         .child(
             dark_btn(
@@ -1043,6 +1109,8 @@ pub fn render_waveform(
                 |this, _, _, cx| {
                     this.history.clear_wave();
                     this.hover_sample = None;
+                    this.wave_pan_ms = 0;
+                    this.wave_dragging = false;
                     cx.notify();
                 },
             )),
@@ -1295,13 +1363,59 @@ pub fn render_waveform(
     }
 
     let mut tick_row = div()
+        .id("wave-time-axis-ticks")
         .flex()
         .flex_row()
         .flex_1()
         .min_w(px(0.0))
         .items_center()
         .justify_between()
-        .px_1();
+        .px_1()
+        .cursor(if wave_dragging {
+            CursorStyle::ClosedHand
+        } else {
+            CursorStyle::OpenHand
+        })
+        .on_scroll_wheel(cx.listener(
+            move |this, ev: &ScrollWheelEvent, _window, cx| {
+                let delta_y = match ev.delta {
+                    ScrollDelta::Lines(pt) => pt.y,
+                    ScrollDelta::Pixels(pt) => f32::from(pt.y),
+                    ScrollDelta::Pages(_) => 0.0,
+                };
+                if delta_y.abs() < 1e-4 {
+                    return;
+                }
+                let (px_x, px_w, _) = plot_rect_for_axis_wheel.get();
+                let cursor_frac = if px_w > 1.0 {
+                    ((f32::from(ev.position.x) - px_x) / px_w).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                this.zoom_waveform_at(delta_y > 0.0, cursor_frac, cx);
+                cx.stop_propagation();
+            },
+        ))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                this.wave_dragging = true;
+                this.wave_drag_start_x = f32::from(ev.position.x);
+                this.wave_drag_start_pan_ms = this.wave_pan_ms;
+                this.hover_sample = None;
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _window, cx| {
+                if this.wave_dragging {
+                    this.wave_dragging = false;
+                    cx.notify();
+                }
+            }),
+        );
     for tick_label in axis_ticks {
         tick_row = tick_row.child(
             div()
@@ -1328,12 +1442,17 @@ pub fn render_waveform(
                 .text_xs()
                 .text_color(if hover_ts_str.is_some() {
                     rgb(0x79c0b8)
+                } else if eff_pan_ms > 0 {
+                    rgb(0xf5d08a)
                 } else {
                     rgb(0x6e7582)
                 })
                 .child(match hover_ts_str {
                     Some(ts) => format!("悬停 {}", ts),
-                    None => "实时时间轴".to_string(),
+                    None if eff_pan_ms > 0 => {
+                        format!("回看 -{:.1}s · 滚轮缩放/左键拖动", eff_pan_ms as f64 / 1000.0)
+                    }
+                    None => "实时时间轴 · 滚轮缩放/左键拖动".to_string(),
                 }),
         )
         .child(tick_row);
@@ -1356,12 +1475,75 @@ pub fn render_waveform(
                         .flex_1()
                         .min_w(px(0.0))
                         .h_full()
+                        .cursor(if wave_dragging {
+                            CursorStyle::ClosedHand
+                        } else {
+                            CursorStyle::OpenHand
+                        })
+                        .on_scroll_wheel(cx.listener(
+                            move |this, ev: &ScrollWheelEvent, _window, cx| {
+                                let delta_y = match ev.delta {
+                                    ScrollDelta::Lines(pt) => pt.y,
+                                    ScrollDelta::Pixels(pt) => f32::from(pt.y),
+                                    ScrollDelta::Pages(_) => 0.0,
+                                };
+                                if delta_y.abs() < 1e-4 {
+                                    return;
+                                }
+                                let (px_x, px_w, _) = plot_rect_for_wheel.get();
+                                let cursor_frac = if px_w > 1.0 {
+                                    ((f32::from(ev.position.x) - px_x) / px_w).clamp(0.0, 1.0)
+                                } else {
+                                    0.5
+                                };
+                                this.zoom_waveform_at(delta_y > 0.0, cursor_frac, cx);
+                                cx.stop_propagation();
+                            },
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                this.wave_dragging = true;
+                                this.wave_drag_start_x = f32::from(ev.position.x);
+                                this.wave_drag_start_pan_ms = this.wave_pan_ms;
+                                this.hover_sample = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _window, cx| {
+                                if this.wave_dragging {
+                                    this.wave_dragging = false;
+                                    cx.notify();
+                                }
+                            }),
+                        )
                         .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
-                            if hover_sample_ms.is_empty() {
-                                return;
-                            }
                             let (px_x, px_w, _) = plot_rect_for_move.get();
                             if px_w <= 1.0 {
+                                return;
+                            }
+                            if this.wave_dragging {
+                                if ev.pressed_button != Some(MouseButton::Left) {
+                                    this.wave_dragging = false;
+                                    cx.notify();
+                                    return;
+                                }
+                                let dx = f32::from(ev.position.x) - this.wave_drag_start_x;
+                                let delta_ms = (dx as f64 / px_w as f64) * (period_ms as f64);
+                                let max_pan = this.max_wave_pan_ms();
+                                let next_pan = (this.wave_drag_start_pan_ms as f64 + delta_ms)
+                                    .clamp(0.0, max_pan as f64) as u64;
+                                if next_pan != this.wave_pan_ms {
+                                    this.wave_pan_ms = next_pan;
+                                    this.hover_sample = None;
+                                    cx.notify();
+                                }
+                                return;
+                            }
+                            if hover_sample_ms.is_empty() {
                                 return;
                             }
                             let rel_x = (f32::from(ev.position.x) - px_x).clamp(0.0, px_w);
@@ -1379,6 +1561,7 @@ pub fn render_waveform(
                                         &table_for_paint,
                                         &tracks_for_paint,
                                         period_secs,
+                                        view_end_ms,
                                         hover_sample,
                                         &plot_rect_for_paint,
                                         window,
@@ -1504,6 +1687,7 @@ fn paint_tracks(
     table: &BmsPointTable,
     tracks: &[TrackDef],
     period_secs: u64,
+    view_end_ms: Option<u64>,
     hover_sample: Option<usize>,
     plot_rect: &Cell<(f32, f32, f32)>,
     window: &mut Window,
@@ -1517,7 +1701,7 @@ fn paint_tracks(
         return;
     }
 
-    let axis = TimeAxisLayout::from_frames(frames, period_secs);
+    let axis = TimeAxisLayout::from_window(frames, period_secs, view_end_ms);
     let plot_w_f = f32::from(plot_w);
     let heights = track_heights(tracks, frames, f32::from(bounds.size.height));
 

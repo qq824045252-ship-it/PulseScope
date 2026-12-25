@@ -131,12 +131,19 @@ pub fn spawn_poller(
                                     prev_regs.clear();
                                     if let Some((w, _, path)) = rec_state.take() {
                                         let st = w.stats();
+                                        drop(w);
+                                        let kept_path = if st.frames == 0 {
+                                            let _ = std::fs::remove_file(&path);
+                                            None
+                                        } else {
+                                            Some(path)
+                                        };
                                         let _ = ev_tx.send(PollerEvent::RecStatus {
                                             active: false,
                                             frames: st.frames,
                                             duration_ms: st.duration_ms,
                                             range_label: String::new(),
-                                            path: Some(path),
+                                            path: kept_path,
                                         });
                                     }
                                     let _ = ev_tx.send(PollerEvent::ConnState(
