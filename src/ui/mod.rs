@@ -304,6 +304,12 @@ pub fn parse_wave_period_secs(raw: &str) -> Option<u64> {
     }
 }
 
+/// 应用新点表时是否保留历史波形：实时连接且已有历史帧时保留（用新点表重新解码），
+/// 避免点一次「应用并保存到项目」就把曲线清空重画。
+pub(crate) fn should_keep_history_on_apply(connected: bool, frame_count: usize) -> bool {
+    connected && frame_count > 0
+}
+
 impl PulseScopeApp {
     /// 仅刷新界面内状态（不发送 PollerCmd），供视图与单元测试共用。
     pub fn apply_table_local(&mut self, next_table: BmsPointTable, status_line: String) {
@@ -1282,14 +1288,31 @@ impl PulseScopeApp {
                     timeout_ms
                 );
                 let wire = next_table.clone();
-                self.apply_table_local(next_table, status);
+                // 实时连接且已有历史帧时：保留波形，用新点表重新解码历史帧（不刷新曲线），
+                // 并用 UpdateTable 保留 poller 的寄存器缓存与 tick，避免下一帧从 tick=1 重来。
+                let keep_history = should_keep_history_on_apply(
+                    self.source.is_connected_target(),
+                    self.history.frames.len(),
+                );
+                if keep_history {
+                    self.status_line = status;
+                    self.table = next_table;
+                    self.history.redecode_with_table(&self.table, self.view_idx);
+                    self.hover_sample = None;
+                } else {
+                    self.apply_table_local(next_table, status);
+                }
                 self.wizard_structure_locked = true;
                 self.show_wizard_modal = false;
                 self.wizard_error = None;
                 self.probe_frame = None;
                 self.clear_wizard_probe();
                 self.persist_current_project_metadata();
-                let _ = self.cmd_tx.send(PollerCmd::SetTable(wire));
+                let _ = self.cmd_tx.send(if keep_history {
+                    PollerCmd::UpdateTable(wire)
+                } else {
+                    PollerCmd::SetTable(wire)
+                });
                 if let Some(cur) = self.playback.as_ref().map(|p| p.cursor) {
                     self.playback_seek_commit(cur, cx);
                 } else {
@@ -4836,6 +4859,16 @@ mod tests {
         assert_eq!(s, "中文除尘");
         let u16_off = utf8_to_utf16_offset("3号高炉", "3号".len());
         assert_eq!(utf16_to_utf8_offset("3号高炉", u16_off), "3号".len());
+    }
+
+    #[test]
+    fn test_apply_table_keeps_history_when_connected_with_frames() {
+        use super::should_keep_history_on_apply;
+        // 实时连接且已有历史帧：保留波形并用新点表重新解码（不再清空刷新）
+        assert!(should_keep_history_on_apply(true, 120));
+        // 未连接或尚无历史帧：走原有清空路径
+        assert!(!should_keep_history_on_apply(false, 120));
+        assert!(!should_keep_history_on_apply(true, 0));
     }
 
     #[test]
