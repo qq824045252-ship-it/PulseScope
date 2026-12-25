@@ -259,15 +259,16 @@ fn render_timing_strip(
             .flex()
             .flex_col()
             .flex_1()
-            .min_w(px(145.0))
-            .h(px(74.0))
+            .min_w(px(0.0))
+            .h_full()
             .overflow_hidden()
-            .p_2()
+            .px_2()
+            .py_1p5()
             .rounded_md()
             .bg(rgb(0x131519))
             .border_1()
             .border_color(rgb(0x282b32))
-            .gap_1()
+            .justify_between()
             .child(
                 div()
                     .flex()
@@ -301,11 +302,11 @@ fn render_timing_strip(
     let mut strip = div()
         .flex()
         .flex_row()
-        .flex_wrap()
         .flex_shrink_0()
+        .h(px(78.0))
+        .overflow_hidden()
         .items_stretch()
         .gap_2()
-        .pt_1()
         .child(stat_card(
             "脉冲阀喷吹脉宽",
             "实测".into(),
@@ -739,7 +740,24 @@ pub fn render_schematic(
         );
     }
 
-    // 固定单行高度防止模拟量数值位数跳变导致上区高度抖动
+    if !frame.anomalies.is_empty() {
+        let anomaly_text = frame.anomalies.join(" | ");
+        left_vals = left_vals.child(
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .bg(rgb(0x4c0519))
+                .border_1()
+                .border_color(rgb(0xf43f5e))
+                .text_color(rgb(0xfecdd3))
+                .truncate()
+                .child(anomaly_text),
+        );
+    }
+
+    // 固定单行高度防止模拟量数值位数跳变或异常告警闪现导致上区高度抖动
     let header = div()
         .flex()
         .flex_row()
@@ -755,6 +773,8 @@ pub fn render_schematic(
         .child(left_vals)
         .child(
             div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_xs()
                 .text_color(rgb(0x9ea4b0))
                 .child(if frame.is_preview {
@@ -783,21 +803,7 @@ pub fn render_schematic(
         scroll_body = scroll_body.child(render_default_enabled_banner(cx));
     }
 
-    if !frame.anomalies.is_empty() {
-        scroll_body = scroll_body.child(
-            div()
-                .flex_shrink_0()
-                .px_3()
-                .py_1p5()
-                .rounded_md()
-                .bg(rgb(0x4c0519))
-                .border_1()
-                .border_color(rgb(0xf43f5e))
-                .text_xs()
-                .text_color(rgb(0xfecdd3))
-                .child(frame.anomalies.join("  |  ")),
-        );
-    }
+    // 异常告警已收敛至顶部固定单行 header，避免动态插拔告警条引起箱体网格上下跳动
 
     if frame.groups.is_empty() {
         scroll_body = scroll_body.child(render_point_table_guide(table, connected, cx));
@@ -820,7 +826,9 @@ pub fn render_schematic(
             div()
                 .flex()
                 .flex_row()
-                .flex_wrap()
+                .flex_shrink_0()
+                .h(px(22.0))
+                .overflow_hidden()
                 .items_center()
                 .justify_between()
                 .gap_2()
@@ -828,10 +836,19 @@ pub fn render_schematic(
                     div()
                         .flex()
                         .flex_row()
-                        .flex_wrap()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .items_center()
                         .gap_2()
-                        .child(div().text_xs().font_semibold().child(group.name.clone()))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_semibold()
+                                .child(group.name.clone()),
+                        )
                         .children(group_timing_badge.map(|badge| {
                             div()
                                 .px_1p5()
@@ -839,14 +856,17 @@ pub fn render_schematic(
                                 .rounded_sm()
                                 .bg(rgb(0x131519))
                                 .border_1()
-                                .border_color(rgb(0x1e2d4a))
+                                .border_color(rgb(0x282b32))
                                 .text_xs()
                                 .text_color(rgb(0x9ad4ce))
+                                .truncate()
                                 .child(badge)
                         })),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_xs()
                         .text_color(rgb(0x6e7582))
                         .child({
@@ -947,16 +967,29 @@ pub fn render_schematic(
                 .gap_1();
 
             let active_v = ch.valves.iter().find(|v| v.firing).map(|v| v.num);
+            let show_mismatch = !frame.is_preview && ch.action_limit_mismatch;
             card = card.child(
                 div()
                     .flex()
                     .flex_row()
+                    .h(px(18.0))
+                    .overflow_hidden()
                     .items_center()
                     .justify_between()
                     .text_xs()
-                    .child(div().font_semibold().child(format!("{}# 箱", ch.num)))
-                    .child(
+                    .child(div().font_semibold().whitespace_nowrap().child(format!("{}# 箱", ch.num)))
+                    .child(if show_mismatch {
                         div()
+                            .px_1()
+                            .rounded_sm()
+                            .bg(rgb(0x881337))
+                            .text_color(rgb(0xfecdd3))
+                            .whitespace_nowrap()
+                            .child("动作≠限位")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .whitespace_nowrap()
                             .text_color(if active_v.is_some() {
                                 rgb(0x79c0b8)
                             } else {
@@ -966,34 +999,10 @@ pub fn render_schematic(
                                 "待机".into()
                             } else {
                                 active_v.map(|v| format!("V{}", v)).unwrap_or_else(|| "空闲".into())
-                            }),
-                    ),
+                            })
+                            .into_any_element()
+                    }),
             );
-
-            // 动作与限位稳态不一致：在箱体卡片上直接标出，现场一眼定位
-            if !frame.is_preview && ch.action_limit_mismatch {
-                card = card.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px_1()
-                        .py_0p5()
-                        .rounded_sm()
-                        .bg(rgb(0x881337))
-                        .border_1()
-                        .border_color(rgb(0xf43f5e))
-                        .text_xs()
-                        .text_color(rgb(0xfecdd3))
-                        .child("动作≠限位")
-                        .child(format!(
-                            "{} / {}",
-                            crate::history::coil_state_label(ch.coil_state),
-                            crate::history::limit_state_label(ch.limit_state)
-                        )),
-                );
-            }
 
             if group.is_offline {
                 // 1. 线圈独立行（仅当点表含得电/失电时显示）
@@ -1024,10 +1033,12 @@ pub fn render_schematic(
                         div()
                             .flex()
                             .flex_row()
+                            .h(px(20.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .items_center()
                             .justify_between()
                             .px_1()
-                            .py_0p5()
                             .rounded_sm()
                             .bg(bg_c)
                             .text_xs()
@@ -1064,10 +1075,12 @@ pub fn render_schematic(
                         div()
                             .flex()
                             .flex_row()
+                            .h(px(20.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .items_center()
                             .justify_between()
                             .px_1()
-                            .py_0p5()
                             .rounded_sm()
                             .bg(bg_c)
                             .text_xs()
@@ -1095,10 +1108,12 @@ pub fn render_schematic(
                         div()
                             .flex()
                             .flex_row()
+                            .h(px(20.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .items_center()
                             .justify_between()
                             .px_1()
-                            .py_0p5()
                             .rounded_sm()
                             .bg(if active_cmd { rgb(0x78350f) } else { rgb(0x20232a) })
                             .text_xs()
