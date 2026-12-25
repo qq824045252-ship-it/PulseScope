@@ -139,12 +139,15 @@ pub fn dark_btn(
 }
 
 /// 上传（导入 Excel）图标 SVG（内联，无需额外资源包）
+#[allow(dead_code)]
 pub const ICON_IMPORT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m17 8-5-5-5 5"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/></svg>"##;
 
 /// 下载（导出标准模板）图标 SVG
+#[allow(dead_code)]
 pub const ICON_EXPORT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>"##;
 
 /// AI 诊断快照（导出 JSON 文件）图标 SVG
+#[allow(dead_code)]
 pub const ICON_AI_SNAPSHOT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M12 18v-6"/><path d="m9 15 3 3 3-3"/></svg>"##;
 
 /// 折叠轨道图标 SVG（向上收起箭头）
@@ -1265,6 +1268,7 @@ impl PulseScopeApp {
         }
     }
 
+    #[allow(dead_code)]
     pub fn save_wizard_json(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name("pulsescope_standard_config.json")
@@ -1287,6 +1291,7 @@ impl PulseScopeApp {
 
     /// 将当前向导中的编辑结果校验并另存为标准 BMS Excel 点位表（.xlsx），
     /// 便于在通用点表基础上修改后沉淀为本厂区专属点表。
+    #[allow(dead_code)]
     pub fn save_wizard_xlsx(&mut self, cx: &mut Context<Self>) {
         self.editing_field = None;
         let dict_ref = self
@@ -1420,19 +1425,150 @@ impl PulseScopeApp {
         }
     }
 
-    pub fn export_ai_snapshot(&mut self, cx: &mut Context<Self>) {
+    /// 一键将当前 AI 诊断快照直接保存到当前项目目录的 snapshots/ 下（零弹窗、统一归档）。
+    pub fn save_project_snapshot(&mut self, cx: &mut Context<Self>) {
         self.sync_ai_bridge();
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name("pulsescope_snapshot.json")
-            .add_filter("JSON 诊断快照", &["json"])
-            .save_file()
-        {
-            match self.ai_bridge.export_to_file(&path) {
-                Ok(()) => self.status_line = format!("已导出 AI 诊断快照: {}", path.display()),
-                Err(err) => self.status_line = format!("快照导出失败: {}", err),
+        self.close_all_popovers();
+        let proj_dir = project_dir_for(&self.current_baghouse_name());
+        let snap_dir = proj_dir.join("snapshots");
+        if let Err(err) = std::fs::create_dir_all(&snap_dir) {
+            self.status_line = format!("创建快照目录失败: {}", err);
+            cx.notify();
+            return;
+        }
+        let fname = format!(
+            "snapshot_{}.json",
+            chrono::Local::now().format("%Y%m%d_%H%M%S")
+        );
+        let path = snap_dir.join(&fname);
+        match self.ai_bridge.export_to_file(&path) {
+            Ok(()) => {
+                self.status_line = format!(
+                    "已保存诊断快照到项目「{}」: snapshots/{}",
+                    self.current_baghouse_name(),
+                    fname
+                );
+            }
+            Err(err) => {
+                self.status_line = format!("快照保存失败: {}", err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 统一导入外部点表或标准配置（支持 .xlsx / .xls / .json），导入后自动归档到当前项目。
+    pub fn import_external_point_file(&mut self, cx: &mut Context<Self>) {
+        self.close_all_popovers();
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("点表或标准配置 (.xlsx / .json)", &["xlsx", "xls", "json"])
+            .pick_file()
+        else {
+            return;
+        };
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        if is_json {
+            match std::fs::read_to_string(&path)
+                .map_err(|e| anyhow::anyhow!(e))
+                .and_then(|s| WizardProfile::from_json(&s))
+            {
+                Ok(profile) => {
+                    self.wizard_profile = profile;
+                    self.wizard_structure_locked = true;
+                    self.wizard_lane_idx = 0;
+                    self.editing_field = None;
+                    self.ime_marked_range = None;
+                    self.wizard_error = None;
+                    self.show_drawer = true;
+                    self.right_tab = RightTab::PointTable;
+                    if self
+                        .wizard_profile
+                        .to_point_table(self.point_dict.as_ref())
+                        .is_ok()
+                    {
+                        self.apply_wizard_profile(cx);
+                    } else {
+                        self.persist_current_project_metadata();
+                        self.sync_wizard_probe(cx);
+                        self.status_line = "已导入标准配置到当前项目，补全地址后点击「应用并保存到项目」".into();
+                    }
+                }
+                Err(err) => {
+                    self.wizard_error = Some(format!("载入标准配置失败: {}", err));
+                }
             }
             cx.notify();
+            return;
         }
+        match load_bms_excel(&path) {
+            Ok(next_table) => {
+                if self.wizard_structure_locked {
+                    let src_name = next_table.source_name.clone();
+                    self.wizard_profile.prefill_from_dictionary(&next_table);
+                    self.point_dict = Some(next_table);
+                    self.wizard_error = None;
+                    self.show_drawer = true;
+                    self.right_tab = RightTab::PointTable;
+                    if self
+                        .wizard_profile
+                        .to_point_table(self.point_dict.as_ref())
+                        .is_ok()
+                    {
+                        self.apply_wizard_profile(cx);
+                        self.status_line = format!(
+                            "已从「{}」导入地址并保存到当前项目",
+                            src_name
+                        );
+                    } else {
+                        self.persist_current_project_metadata();
+                        self.sync_wizard_probe(cx);
+                        self.status_line = format!(
+                            "已从「{}」预填可用地址，补全空缺后点击「应用并保存到项目」",
+                            src_name
+                        );
+                    }
+                } else {
+                    let stem_name = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    if let Some(mut profile) = WizardProfile::from_point_table(&next_table) {
+                        if profile.baghouse_name.trim().is_empty() {
+                            if let Some(stem) = stem_name {
+                                profile.baghouse_name = stem;
+                            }
+                        }
+                        self.wizard_profile = profile;
+                        self.wizard_structure_locked = true;
+                        self.wizard_lane_idx = 0;
+                    }
+                    let wire = next_table.clone();
+                    self.apply_table_local(
+                        next_table,
+                        format!("已导入点表并归档到项目: {}", path.display()),
+                    );
+                    let _ = self.cmd_tx.send(PollerCmd::SetTable(wire));
+                    self.persist_current_project_metadata();
+                    if let Some(cur) = self.playback.as_ref().map(|p| p.cursor) {
+                        self.playback_seek_commit(cur, cx);
+                    } else {
+                        self.sync_ai_bridge();
+                    }
+                }
+                cx.notify();
+            }
+            Err(err) => {
+                self.status_line = format!("点表导入失败: {}", err);
+                cx.notify();
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn export_ai_snapshot(&mut self, cx: &mut Context<Self>) {
+        self.save_project_snapshot(cx);
     }
 
     pub fn connect_now(&mut self, cx: &mut Context<Self>) {
@@ -3045,6 +3181,22 @@ impl PulseScopeApp {
                     .flex_col()
                     .gap_1()
                     .child(
+                        dark_btn("pop-proj-snap", "保存当前诊断快照到项目", BtnStyle::Primary)
+                            .w_full()
+                            .justify_start()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_project_snapshot(cx);
+                            })),
+                    )
+                    .child(
+                        dark_btn("pop-proj-import", "导入外部点表 / 配置 (.xlsx / .json)", BtnStyle::Normal)
+                            .w_full()
+                            .justify_start()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.import_external_point_file(cx);
+                            })),
+                    )
+                    .child(
                         dark_btn("pop-proj-wizard", "配置引导 / 修改当前除尘器", BtnStyle::Normal)
                             .w_full()
                             .justify_start()
@@ -3054,7 +3206,7 @@ impl PulseScopeApp {
                             })),
                     )
                     .child(
-                        dark_btn("pop-proj-export", "导出当前项目（点表+配置+录制+快照）", BtnStyle::Normal)
+                        dark_btn("pop-proj-export", "导出整个项目（点表·配置·录制·快照）", BtnStyle::Normal)
                             .w_full()
                             .justify_start()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -3903,15 +4055,6 @@ impl Render for PulseScopeApp {
             .items_center()
             .gap_1p5()
             .child(sim_group)
-            .child(
-                icon_btn(
-                    "top-ai-snap",
-                    ICON_AI_SNAPSHOT_SVG,
-                    "导出 AI 诊断快照 (JSON)",
-                    BtnStyle::Ghost,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.export_ai_snapshot(cx))),
-            )
             .child(
                 dark_btn(
                     "top-drawer-btn",

@@ -5,8 +5,7 @@ use crate::model::{DecodedFrame, EventKind, LogFilter, PoppetPolarity};
 use crate::poller::RAW_SCAN_START;
 use crate::ui::wizard::format_live_probe;
 use crate::ui::{
-    BtnStyle, EditField, ICON_COLLAPSE_DRAWER_SVG, ICON_EXPORT_SVG, ICON_IMPORT_SVG,
-    PulseScopeApp, RightTab, dark_btn, icon_btn,
+    BtnStyle, EditField, ICON_COLLAPSE_DRAWER_SVG, PulseScopeApp, RightTab, dark_btn, icon_btn,
 };
 use crate::wizard::{
     ChamberSignalKind, CleaningMode, PointSlotKind, PoppetActionKind, PoppetStatusKind,
@@ -155,35 +154,7 @@ pub fn render_right_drawer(
                             )),
                         )
                         .into_any_element(),
-                    RightTab::PointTable => div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            dark_btn("pt-edit-struct", "引导", BtnStyle::Ghost).on_click(
-                                cx.listener(|this, _, _, cx| this.open_wizard(cx)),
-                            ),
-                        )
-                        .child(
-                            icon_btn(
-                                "pt-exp-top",
-                                ICON_EXPORT_SVG,
-                                "另存为点表 (.xlsx)",
-                                BtnStyle::Normal,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.save_wizard_xlsx(cx))),
-                        )
-                        .child(
-                            icon_btn(
-                                "pt-imp-top",
-                                ICON_IMPORT_SVG,
-                                "导入通用点表 (.xlsx)",
-                                BtnStyle::Primary,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.import_excel(cx))),
-                        )
-                        .into_any_element(),
+                    RightTab::PointTable => div().into_any_element(),
                 })
                 .child(
                     icon_btn(
@@ -342,7 +313,7 @@ fn render_unified_point_table(
             .rounded_md()
             .bg(rgb(0x131519))
             .border_1()
-            .border_color(rgb(0x1e2d4a))
+            .border_color(rgb(0x2b2f38))
             .gap_1p5()
             .child(
                 div()
@@ -359,21 +330,8 @@ fn render_unified_point_table(
                             .child(format!("已定型点表（共 {} 路）", lane_count)),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                dark_btn("pt-load-std", "载入标准配置", BtnStyle::Ghost)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.load_wizard_json(cx);
-                                    })),
-                            )
-                            .child(
-                                dark_btn("pt-change-struct", "修改结构", BtnStyle::Ghost)
-                                    .on_click(cx.listener(|this, _, _, cx| this.open_wizard(cx))),
-                            ),
+                        dark_btn("pt-change-struct", "修改结构", BtnStyle::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_wizard(cx))),
                     ),
             )
             .child(
@@ -1042,7 +1000,7 @@ fn render_unified_point_table(
                     .items_center()
                     .gap_1p5()
                     .child(
-                        dark_btn("pt-cfg-apply", "应用生效", BtnStyle::Success)
+                        dark_btn("pt-cfg-apply", "应用并保存到项目", BtnStyle::Success)
                             .flex_1()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.apply_wizard_profile(cx);
@@ -1052,27 +1010,6 @@ fn render_unified_point_table(
                         dark_btn("pt-cfg-reload", "重置", BtnStyle::Ghost).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.reload_wizard_profile_from_table(cx);
-                            }),
-                        ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        dark_btn("pt-save-std", "另存为标准配置 (.json)", BtnStyle::Primary)
-                            .flex_1()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_wizard_json(cx);
-                            })),
-                    )
-                    .child(
-                        dark_btn("pt-save-xlsx", "另存为 .xlsx", BtnStyle::Normal).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.save_wizard_xlsx(cx);
                             }),
                         ),
                     ),
