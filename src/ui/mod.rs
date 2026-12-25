@@ -233,6 +233,7 @@ pub struct PulseScopeApp {
     pub wizard_lane_idx: usize,
     pub wizard_profile: WizardProfile,
     pub wizard_error: Option<String>,
+    pub playback_error: Option<String>,
     pub point_dict: Option<BmsPointTable>,
     /// 尚未应用点表时配置引导的临时只读探测帧（不进入历史曲线）
     pub probe_frame: Option<DecodedFrame>,
@@ -493,6 +494,7 @@ impl PulseScopeApp {
             wizard_lane_idx: 0,
             wizard_profile: WizardProfile::default_single(),
             wizard_error: None,
+            playback_error: None,
             point_dict: None,
             probe_frame: None,
             last_probe_addrs: Vec::new(),
@@ -1884,6 +1886,7 @@ impl PulseScopeApp {
     pub fn toggle_playback_popover(&mut self, cx: &mut Context<Self>) {
         let next = !self.show_playback_popover;
         self.close_all_popovers();
+        self.playback_error = None;
         self.show_playback_popover = next;
         if next {
             self.refresh_projects();
@@ -2112,12 +2115,16 @@ impl PulseScopeApp {
         let session = match RecSession::load(&path) {
             Ok(s) => s,
             Err(err) => {
-                self.status_line = format!("打开录制文件失败: {}", err);
+                let msg = format!("无法回放：{}", err);
+                self.status_line = msg.clone();
+                self.playback_error = Some(msg);
+                self.show_playback_popover = true;
                 cx.notify();
                 return;
             }
         };
 
+        self.playback_error = None;
         // 进入回放前自动停止录制并物理断开 PLC，保证 100% 只读
         if self.rec_active {
             let _ = self.cmd_tx.send(PollerCmd::StopRecording);
@@ -2132,25 +2139,36 @@ impl PulseScopeApp {
         let _ = self.cmd_tx.send(PollerCmd::SetAllowLiveWrite(false));
         self.show_conn_modal = false;
         self.close_all_popovers();
-        if !session.header.baghouse_name.trim().is_empty()
-            && self.wizard_profile.baghouse_name.trim().is_empty()
-        {
-            self.wizard_profile.baghouse_name = session.header.baghouse_name.clone();
-        }
 
-        // 若当前工作区无点表且录制文件附带完整点表快照，自动恢复点表与告警宽限，并同步给 poller
-        if self.table.is_empty() {
+        let rec_baghouse = session.header.baghouse_name.trim().to_string();
+        let switching_project = !rec_baghouse.is_empty()
+            && rec_baghouse != self.wizard_profile.baghouse_name.trim();
+
+        // 若当前工作区无点表或正在回放其他项目的录制文件，自动恢复该录制附带的完整点表快照
+        if self.table.is_empty() || switching_project {
             if let Some(snap_table) = session.header.table.clone() {
                 self.history.mismatch_timeout_ms = session.header.mismatch_timeout_ms;
                 self.point_dict = Some(snap_table.clone());
                 self.table = snap_table.clone();
                 self.view_idx = 0;
-                if let Some(profile) = WizardProfile::from_point_table(&self.table) {
+                if let Some(mut profile) = WizardProfile::from_point_table(&self.table) {
+                    if !rec_baghouse.is_empty() {
+                        profile.baghouse_name = rec_baghouse.clone();
+                    }
                     self.wizard_profile = profile;
+                    self.wizard_structure_locked = true;
                     self.wizard_lane_idx = 0;
                 }
                 let _ = self.cmd_tx.send(PollerCmd::SetTable(snap_table));
             }
+        }
+        if !rec_baghouse.is_empty() && self.wizard_profile.baghouse_name.trim().is_empty() {
+            self.wizard_profile.baghouse_name = rec_baghouse;
+        }
+        // 纯原始寄存器录制（无点表）时，自动打开右侧「原始寄存器」抽屉以便直观看到回放数据
+        if self.table.is_empty() {
+            self.show_drawer = true;
+            self.right_tab = RightTab::Registers;
         }
 
         let file_name = path
@@ -3139,6 +3157,8 @@ impl PulseScopeApp {
 
         div()
             .id("project-popover-card")
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .absolute()
             .top(px(46.0))
             .left(px(16.0))
@@ -3360,6 +3380,7 @@ impl PulseScopeApp {
             } else {
                 for (idx, ev) in proj.events.iter().enumerate() {
                     let ev_path = ev.path.clone();
+                    let empty_rec = ev.frames == 0;
                     let meta = format!(
                         "{} · {} · {} 帧 · {}",
                         ev.started_at,
@@ -3382,7 +3403,14 @@ impl PulseScopeApp {
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(0x22252b)).border_color(rgb(0x4b5260)))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_playback_from_path(ev_path.clone(), cx);
+                                if empty_rec {
+                                    this.playback_error = Some(
+                                        "该录制为 0 帧（录制期间未收到有效 PLC 数据），无法回放".into(),
+                                    );
+                                    cx.notify();
+                                } else {
+                                    this.start_playback_from_path(ev_path.clone(), cx);
+                                }
                             }))
                             .child(
                                 div()
@@ -3395,15 +3423,23 @@ impl PulseScopeApp {
                                         div()
                                             .text_xs()
                                             .font_semibold()
-                                            .text_color(rgb(0xe6e8ec))
+                                            .text_color(if empty_rec {
+                                                rgb(0x6e7582)
+                                            } else {
+                                                rgb(0xe6e8ec)
+                                            })
                                             .truncate()
                                             .child(ev.title.clone()),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(0xd99b38))
-                                            .child("▶ 回放"),
+                                            .text_color(if empty_rec {
+                                                rgb(0x6e7582)
+                                            } else {
+                                                rgb(0xd99b38)
+                                            })
+                                            .child(if empty_rec { "空录制" } else { "▶ 回放" }),
                                     ),
                             )
                             .child(
@@ -3436,8 +3472,10 @@ impl PulseScopeApp {
             300.0
         };
 
-        div()
+        let mut pb_card = div()
             .id("playback-popover-card")
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .absolute()
             .top(px(46.0))
             .left(px(left_x))
@@ -3517,8 +3555,22 @@ impl PulseScopeApp {
                                 this.open_playback_dialog(cx);
                             })),
                     ),
-            )
-            .into_any_element()
+            );
+        if let Some(err) = self.playback_error.as_deref() {
+            pb_card = pb_card.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(0x3d1822))
+                    .border_1()
+                    .border_color(rgb(0xc84b63))
+                    .text_xs()
+                    .text_color(rgb(0xfecdd3))
+                    .child(err.to_string()),
+            );
+        }
+        pb_card.into_any_element()
     }
 
     fn render_sim_popover(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3565,6 +3617,8 @@ impl PulseScopeApp {
         let (sx, sw) = self.sim_btn_rect.get();
         let mut sim_card = div()
             .id("sim-popover-card")
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .absolute()
             .top(px(46.0))
             .w(px(sim_pop_w));
@@ -4235,16 +4289,12 @@ impl Render for PulseScopeApp {
         }
 
         if self.show_project_popover || self.show_playback_popover || self.show_sim_popover {
-            // 点击遮罩空白处收起浮层；遮罩从顶栏下沿（46px）开始，不挡住顶栏按钮，
-            // 否则再次点击顶栏按钮时遮罩先关掉浮层、按钮又把浮层翻回打开，导致无法收回。
             root = root.child(
                 div()
                     .id("popover-dismiss-backdrop")
+                    .occlude()
                     .absolute()
-                    .top(px(46.0))
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
+                    .inset_0()
                     .bg(rgba(0x00000001))
                     .on_mouse_down(
                         MouseButton::Left,

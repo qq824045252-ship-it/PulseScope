@@ -255,20 +255,27 @@ pub fn spawn_poller(
                                 PollerCmd::StopRecording => {
                                     if let Some((writer, _, path)) = rec_state.take() {
                                         let st = writer.stats();
+                                        drop(writer);
+                                        let msg = if st.frames == 0 {
+                                            let _ = std::fs::remove_file(&path);
+                                            "录制已停止（期间未收到有效 PLC 采样帧，已自动清理空文件）".to_string()
+                                        } else {
+                                            format!(
+                                                "录制已停止: {} ({} 帧, {:.1}s, {:.1} KB)",
+                                                path.display(),
+                                                st.frames,
+                                                st.duration_ms as f64 / 1000.0,
+                                                st.bytes as f64 / 1024.0
+                                            )
+                                        };
                                         let _ = ev_tx.send(PollerEvent::RecStatus {
                                             active: false,
                                             frames: st.frames,
                                             duration_ms: st.duration_ms,
                                             range_label: String::new(),
-                                            path: Some(path.clone()),
+                                            path: (st.frames > 0).then_some(path),
                                         });
-                                        let _ = ev_tx.send(PollerEvent::Status(format!(
-                                            "录制已停止: {} ({} 帧, {:.1}s, {:.1} KB)",
-                                            path.display(),
-                                            st.frames,
-                                            st.duration_ms as f64 / 1000.0,
-                                            st.bytes as f64 / 1024.0
-                                        )));
+                                        let _ = ev_tx.send(PollerEvent::Status(msg));
                                     }
                                 }
                             }
