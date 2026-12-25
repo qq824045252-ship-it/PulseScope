@@ -894,7 +894,7 @@ pub fn render_waveform(
     let oldest_sample_ms = history.frames.front().map(|f| f.sample_ms);
     let eff_pan_ms = match (oldest_sample_ms, latest_sample_ms) {
         (Some(first), Some(last)) => {
-            let max_pan = last.saturating_sub(first).saturating_sub(period_ms / 10);
+            let max_pan = last.saturating_sub(first).saturating_sub(period_ms);
             pan_ms.min(max_pan)
         }
         _ => 0,

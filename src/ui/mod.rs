@@ -1734,8 +1734,15 @@ impl PulseScopeApp {
         }
         let old_ms = old_secs.saturating_mul(1000) as f64;
         let new_ms = new_secs.saturating_mul(1000) as f64;
-        let right_weight = (1.0 - cursor_frac.clamp(0.0, 1.0)) as f64;
-        let next_pan = (self.wave_pan_ms as f64 + right_weight * (old_ms - new_ms)).max(0.0) as u64;
+        // 实时跟随态（未手动左键拖看历史且未暂停/未回放）下缩放：保持右缘紧跟最新实时帧，曲线继续实时滚动；
+        // 仅在历史回看态、暂停态或回放态下以光标处时间点为锚点缩放。
+        let keep_live_tail = self.wave_pan_ms == 0 && !self.paused && !self.is_playback();
+        let next_pan = if keep_live_tail {
+            0
+        } else {
+            let right_weight = (1.0 - cursor_frac.clamp(0.0, 1.0)) as f64;
+            (self.wave_pan_ms as f64 + right_weight * (old_ms - new_ms)).max(0.0) as u64
+        };
         self.wave_period_secs = new_secs;
         self.wave_window_input = new_secs.to_string();
         let poll_ms = match &self.source {
@@ -1769,7 +1776,7 @@ impl PulseScopeApp {
         let first = self.history.frames.front().map(|f| f.sample_ms).unwrap_or(last.sample_ms);
         let span = last.sample_ms.saturating_sub(first);
         let period_ms = self.wave_period_secs.max(1).saturating_mul(1000);
-        span.saturating_sub(period_ms / 10)
+        span.saturating_sub(period_ms)
     }
 
     pub fn begin_wave_window_edit(&mut self, cx: &mut Context<Self>) {
