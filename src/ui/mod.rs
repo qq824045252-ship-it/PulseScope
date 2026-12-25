@@ -395,7 +395,7 @@ impl PulseScopeApp {
                             } else {
                                 let prev_last_ms = app.history.frames.back().map(|f| f.sample_ms);
                                 let new_ms = frame.sample_ms;
-                                if app.wave_pan_ms > 0 {
+                                if app.paused || app.wave_pan_ms > 0 {
                                     if let Some(prev_ms) = prev_last_ms {
                                         let dt = new_ms.saturating_sub(prev_ms);
                                         app.wave_pan_ms = app.wave_pan_ms.saturating_add(dt);
@@ -1690,20 +1690,14 @@ impl PulseScopeApp {
         cx.notify();
     }
 
-    /// 暂停只冻结波形视口（把视口钉在点击「暂停」那一刻），后台 PLC 轮询、时序统计与
-    /// `.psrec` 录制全程连续运行；点「继续」直接回到实时跟随且波形无断档。
+    /// 仅冻结/恢复多轨波形曲线视图，不中断后台 PLC 采集、时序统计与 .psrec 录制
     pub fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         self.paused = !self.paused;
-        if self.paused {
-            // 置一个极小正偏移，让后续每帧按 dt 递增 wave_pan_ms，从而把视口右缘钉住
-            if self.wave_pan_ms == 0 {
-                self.wave_pan_ms = 1;
-            }
-        } else {
+        if !self.paused {
             self.wave_pan_ms = 0;
             self.wave_dragging = false;
+            self.hover_sample = None;
         }
-        self.hover_sample = None;
         cx.notify();
     }
 
@@ -1787,11 +1781,7 @@ impl PulseScopeApp {
         let first = self.history.frames.front().map(|f| f.sample_ms).unwrap_or(last.sample_ms);
         let span = last.sample_ms.saturating_sub(first);
         let period_ms = self.wave_period_secs.max(1).saturating_mul(1000);
-        if self.paused {
-            span
-        } else {
-            span.saturating_sub(period_ms)
-        }
+        span.saturating_sub(period_ms)
     }
 
     pub fn begin_wave_window_edit(&mut self, cx: &mut Context<Self>) {
@@ -2216,6 +2206,7 @@ impl PulseScopeApp {
             cx.notify();
             return;
         }
+        // 波形暂停仅冻结界面曲线，后台采集与录制始终连续运行
         let baghouse_name = self.current_baghouse_name();
         let path = default_recording_path_for(&baghouse_name);
         let event_name = format!("{} 录制", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
@@ -3355,6 +3346,18 @@ impl PulseScopeApp {
                             .child(cur_dir.display().to_string()),
                     ),
             )
+            .children(self.rec_active.then(|| {
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(0x3a1c22))
+                    .border_1()
+                    .border_color(rgb(0x881337))
+                    .text_xs()
+                    .text_color(rgb(0xfecdd3))
+                    .child("录制进行中 · 项目切换与配置修改已锁定")
+            }))
             .child(
                 div()
                     .flex()
@@ -3418,19 +3421,7 @@ impl PulseScopeApp {
                     )
                     .child(list),
             )
-                    .children(self.rec_active.then(|| {
-            div()
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .bg(rgb(0x3a1c22))
-                .border_1()
-                .border_color(rgb(0x881337))
-                .text_xs()
-                .text_color(rgb(0xfecdd3))
-                .child("录制进行中 · 项目切换与配置修改已锁定")
-        }))
-        .into_any_element()
+            .into_any_element()
     }
 
     fn render_playback_popover(&self, cx: &mut Context<Self>) -> AnyElement {

@@ -894,8 +894,7 @@ pub fn render_waveform(
     let oldest_sample_ms = history.frames.front().map(|f| f.sample_ms);
     let eff_pan_ms = match (oldest_sample_ms, latest_sample_ms) {
         (Some(first), Some(last)) => {
-            let span = last.saturating_sub(first);
-            let max_pan = if paused { span } else { span.saturating_sub(period_ms) };
+            let max_pan = last.saturating_sub(first).saturating_sub(period_ms);
             pan_ms.min(max_pan)
         }
         _ => 0,
@@ -1063,7 +1062,7 @@ pub fn render_waveform(
     } else {
         rgb(0xd0d4dc)
     };
-    if eff_pan_ms > 0 {
+    if eff_pan_ms > 0 && !paused {
         controls = controls.child(
             dark_btn("wave-back-live", "回实时", BtnStyle::Primary).on_click(cx.listener(
                 |this, _, _, cx| {
