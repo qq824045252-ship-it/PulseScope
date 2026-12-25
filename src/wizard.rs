@@ -397,6 +397,8 @@ pub struct WizardAnalogItem {
 /// 方案 B 三步紧凑引导配置档案
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WizardProfile {
+    /// 除尘器完整名称（引导必填，用于项目目录归档与点表/录制/AI 导出命名）
+    pub baghouse_name: String,
     pub lanes: Vec<WizardLaneConfig>,
     /// 多路时默认各路采用相同在线/离线模式，取消勾选后每路独立
     pub uniform_mode: bool,
@@ -434,10 +436,20 @@ fn bitmap_first_addr_and_len(map: &BTreeMap<u16, BitBinding>) -> Option<(String,
 impl WizardProfile {
     pub fn default_single() -> Self {
         Self {
+            baghouse_name: String::new(),
             lanes: vec![WizardLaneConfig::new_lane(0, CleaningMode::Offline)],
             uniform_mode: true,
             analogs: default_analogs(),
         }
+    }
+
+    /// 校验除尘器完整名称是否已填写（引导必填）
+    pub fn validate_baghouse_name(&self) -> Result<String> {
+        let name = self.baghouse_name.trim();
+        if name.is_empty() {
+            bail!("请先填写除尘器完整名称（用于建立项目目录与归档录制/导出）");
+        }
+        Ok(name.to_string())
     }
 
     /// 调整路数（1 = 单路，2 = 双路，3..=8 = 多路）
@@ -616,7 +628,21 @@ impl WizardProfile {
                 })
                 .collect()
         };
+        let raw_name = table.source_name.trim();
+        let baghouse_name = if raw_name.is_empty()
+            || raw_name.starts_with("引导配置")
+            || raw_name.starts_with("已定型草稿")
+        {
+            String::new()
+        } else {
+            raw_name
+                .strip_suffix(".xlsx")
+                .or_else(|| raw_name.strip_suffix(".xls"))
+                .unwrap_or(raw_name)
+                .to_string()
+        };
         Some(Self {
+            baghouse_name,
             lanes,
             uniform_mode,
             analogs,
@@ -735,10 +761,14 @@ impl WizardProfile {
     /// 用于引导定型完成后立即将主界面切换到目标在线/离线结构，彻底清除旧模板的残留画面。
     pub fn to_preview_point_table(&self) -> BmsPointTable {
         let mut table = BmsPointTable {
-            source_name: match self.lanes.len() {
-                1 => "已定型草稿 · 单路".into(),
-                2 => "已定型草稿 · 双路".into(),
-                n => format!("已定型草稿 · {}路", n),
+            source_name: if !self.baghouse_name.trim().is_empty() {
+                self.baghouse_name.trim().to_string()
+            } else {
+                match self.lanes.len() {
+                    1 => "已定型草稿 · 单路".into(),
+                    2 => "已定型草稿 · 双路".into(),
+                    n => format!("已定型草稿 · {}路", n),
+                }
             },
             ..Default::default()
         };
@@ -862,10 +892,14 @@ impl WizardProfile {
         }
 
         let mut table = BmsPointTable {
-            source_name: match self.lanes.len() {
-                1 => "引导配置 · 单路".into(),
-                2 => "引导配置 · 双路".into(),
-                n => format!("引导配置 · {}路", n),
+            source_name: if !self.baghouse_name.trim().is_empty() {
+                self.baghouse_name.trim().to_string()
+            } else {
+                match self.lanes.len() {
+                    1 => "引导配置 · 单路".into(),
+                    2 => "引导配置 · 双路".into(),
+                    n => format!("引导配置 · {}路", n),
+                }
             },
             ..Default::default()
         };
@@ -1305,13 +1339,17 @@ impl WizardProfile {
             .collect::<Vec<_>>()
             .join(",\n");
         format!(
-            "{{\n  \"version\": 1,\n  \"uniform_mode\": {},\n  \"lanes\": [\n{}\n  ],\n  \"analogs\": [\n{}\n  ]\n}}\n",
-            self.uniform_mode, lanes_json, analogs_json
+            "{{\n  \"version\": 1,\n  \"baghouse_name\": \"{}\",\n  \"uniform_mode\": {},\n  \"lanes\": [\n{}\n  ],\n  \"analogs\": [\n{}\n  ]\n}}\n",
+            esc_json(&self.baghouse_name),
+            self.uniform_mode,
+            lanes_json,
+            analogs_json
         )
     }
 
     /// 解析由 `to_json` 导出的引导方案文件。
     pub fn from_json(raw: &str) -> Result<Self> {
+        let baghouse_name = extract_str_field(raw, "baghouse_name").unwrap_or_default();
         let uniform_mode = extract_bool_field(raw, "uniform_mode").unwrap_or(true);
         if let Some(ver) = extract_u64_field(raw, "version") {
             if ver != 1 {
@@ -1424,6 +1462,7 @@ impl WizardProfile {
         }
 
         Ok(Self {
+            baghouse_name,
             // 单路清灰不存在「逐路独立」选择，统一归一为 true
             uniform_mode: if lanes.len() <= 1 { true } else { uniform_mode },
             lanes,
@@ -2476,5 +2515,18 @@ mod tests {
         two.uniform_mode = false;
         let restored_two = WizardProfile::from_json(&two.to_json()).unwrap();
         assert!(!restored_two.uniform_mode, "双路应保留逐路独立模式");
+    }
+
+    #[test]
+    fn test_baghouse_name_validation_and_json_roundtrip() {
+        let mut p = WizardProfile::default_single();
+        assert!(p.validate_baghouse_name().is_err());
+        p.baghouse_name = "3号高炉出铁场1#布袋除尘器".into();
+        assert_eq!(p.validate_baghouse_name().unwrap(), "3号高炉出铁场1#布袋除尘器");
+        let j = p.to_json();
+        let parsed = WizardProfile::from_json(&j).unwrap();
+        assert_eq!(parsed.baghouse_name, "3号高炉出铁场1#布袋除尘器");
+        let prev = parsed.to_preview_point_table();
+        assert_eq!(prev.source_name, "3号高炉出铁场1#布袋除尘器");
     }
 }

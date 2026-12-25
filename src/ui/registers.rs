@@ -5,8 +5,8 @@ use crate::model::{DecodedFrame, EventKind, LogFilter, PoppetPolarity};
 use crate::poller::RAW_SCAN_START;
 use crate::ui::wizard::format_live_probe;
 use crate::ui::{
-    BtnStyle, EditField, ICON_EXPORT_SVG, ICON_IMPORT_SVG, PulseScopeApp, RightTab, dark_btn,
-    icon_btn,
+    BtnStyle, EditField, ICON_COLLAPSE_DRAWER_SVG, ICON_EXPORT_SVG, ICON_IMPORT_SVG,
+    PulseScopeApp, RightTab, dark_btn, icon_btn,
 };
 use crate::wizard::{
     ChamberSignalKind, CleaningMode, PointSlotKind, PoppetActionKind, PoppetStatusKind,
@@ -35,7 +35,7 @@ pub fn render_right_drawer(
         .gap_1p5()
         .pb_2()
         .border_b_1()
-        .border_color(rgb(0x1e293b))
+        .border_color(rgb(0x22252b))
         .child(
             div()
                 .flex()
@@ -106,10 +106,10 @@ pub fn render_right_drawer(
                             .py_0p5()
                             .rounded_sm()
                             .text_xs()
-                            .bg(rgb(0x1e1b4b))
+                            .bg(rgb(0x262118))
                             .border_1()
-                            .border_color(rgb(0x6366f1))
-                            .text_color(rgb(0xc7d2fe))
+                            .border_color(rgb(0xd99b38))
+                            .text_color(rgb(0xf5d08a))
                             .child("回放只读")
                             .into_any_element()
                     } else {
@@ -120,9 +120,9 @@ pub fn render_right_drawer(
                             .rounded_sm()
                             .cursor_pointer()
                             .text_xs()
-                            .bg(if allow_live_write { rgb(0x881337) } else { rgb(0x1e293b) })
+                            .bg(if allow_live_write { rgb(0x881337) } else { rgb(0x22252b) })
                             .border_1()
-                            .border_color(if allow_live_write { rgb(0xf43f5e) } else { rgb(0x334155) })
+                            .border_color(if allow_live_write { rgb(0xf43f5e) } else { rgb(0x333740) })
                             .text_color(if allow_live_write { rgb(0xfecdd3) } else { rgb(0xfbbf24) })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_live_write(cx)))
                             .child(if allow_live_write { "FC06已解锁" } else { "只读" })
@@ -184,7 +184,20 @@ pub fn render_right_drawer(
                             .on_click(cx.listener(|this, _, _, cx| this.import_excel(cx))),
                         )
                         .into_any_element(),
-                }),
+                })
+                .child(
+                    icon_btn(
+                        "drawer-collapse-btn",
+                        ICON_COLLAPSE_DRAWER_SVG,
+                        "收起寄存器·流水抽屉 (Esc)",
+                        BtnStyle::Ghost,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_drawer = false;
+                        this.sync_wizard_probe(cx);
+                        cx.notify();
+                    })),
+                ),
         );
 
     let body = match active_tab {
@@ -211,8 +224,8 @@ pub fn render_right_drawer(
                 let color = match ev.kind {
                     EventKind::Anomaly => rgb(0xfda4af),
                     EventKind::Poppet => rgb(0xfde68a),
-                    EventKind::Pulse => rgb(0x7dd3fc),
-                    EventKind::Info => rgb(0x94a3b8),
+                    EventKind::Pulse => rgb(0x9ad4ce),
+                    EventKind::Info => rgb(0x9ea4b0),
                 };
                 log_list = log_list.child(
                     div()
@@ -220,7 +233,7 @@ pub fn render_right_drawer(
                         .px_2()
                         .py_1()
                         .rounded_sm()
-                        .bg(rgb(0x0b0f17))
+                        .bg(rgb(0x111214))
                         .text_xs()
                         .text_color(color)
                         .child(format!("{}  [{}]  {}", ev.timestamp, ev.addr, ev.message)),
@@ -231,9 +244,9 @@ pub fn render_right_drawer(
                     div()
                         .p_3()
                         .rounded_md()
-                        .bg(rgb(0x0b0f17))
+                        .bg(rgb(0x111214))
                         .text_xs()
-                        .text_color(rgb(0x64748b))
+                        .text_color(rgb(0x6e7582))
                         .child("暂无过程变化记录。联机后，每次箱体/阀门状态切换、脉冲阀喷吹及异常将从上往下自动追加。"),
                 );
             }
@@ -250,9 +263,9 @@ pub fn render_right_drawer(
         .h_full()
         .min_h(px(0.0))
         .p_3()
-        .bg(rgb(0x0f172a))
+        .bg(rgb(0x181a1e))
         .border_l_1()
-        .border_color(rgb(0x334155))
+        .border_color(rgb(0x333740))
         .overflow_hidden()
         .child(tab_header)
         .child(body)
@@ -327,7 +340,7 @@ fn render_unified_point_table(
             .flex_shrink_0()
             .p_2()
             .rounded_md()
-            .bg(rgb(0x0b1221))
+            .bg(rgb(0x131519))
             .border_1()
             .border_color(rgb(0x1e2d4a))
             .gap_1p5()
@@ -342,7 +355,7 @@ fn render_unified_point_table(
                         div()
                             .text_xs()
                             .font_semibold()
-                            .text_color(rgb(0x7dd3fc))
+                            .text_color(rgb(0x9ad4ce))
                             .child(format!("已定型点表（共 {} 路）", lane_count)),
                     )
                     .child(
@@ -366,7 +379,7 @@ fn render_unified_point_table(
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x94a3b8))
+                    .text_color(rgb(0x9ea4b0))
                     .child(format!("{}：{}", lane.name, signal_summary)),
             );
 
@@ -414,9 +427,9 @@ fn render_unified_point_table(
             .flex_shrink_0()
             .p_2()
             .rounded_md()
-            .bg(rgb(0x0b0f17))
+            .bg(rgb(0x111214))
             .border_1()
-            .border_color(rgb(0x1e293b))
+            .border_color(rgb(0x22252b))
             .gap_1p5()
             .child(
                 div()
@@ -431,7 +444,7 @@ fn render_unified_point_table(
                             .flex_row()
                             .items_center()
                             .gap_1()
-                            .child(div().text_xs().text_color(rgb(0x94a3b8)).child("箱数"))
+                            .child(div().text_xs().text_color(rgb(0x9ea4b0)).child("箱数"))
                             .child(drawer_input(
                                 app,
                                 ("pt-ch-cnt", lane_idx),
@@ -440,7 +453,7 @@ fn render_unified_point_table(
                                 44.0,
                                 cx,
                             ))
-                            .child(div().text_xs().text_color(rgb(0x94a3b8)).child("阀数"))
+                            .child(div().text_xs().text_color(rgb(0x9ea4b0)).child("阀数"))
                             .child(drawer_input(
                                 app,
                                 ("pt-vl-cnt", lane_idx),
@@ -546,7 +559,7 @@ fn render_unified_point_table(
                                     .w(px(76.0))
                                     .flex_shrink_0()
                                     .text_xs()
-                                    .text_color(rgb(0x94a3b8))
+                                    .text_color(rgb(0x9ea4b0))
                                     .child("告警宽限"),
                             )
                             .child(drawer_input(
@@ -557,7 +570,7 @@ fn render_unified_point_table(
                                 74.0,
                                 cx,
                             ))
-                            .child(div().text_xs().text_color(rgb(0x64748b)).child("ms")),
+                            .child(div().text_xs().text_color(rgb(0x6e7582)).child("ms")),
                     );
                 }
             }
@@ -645,9 +658,9 @@ fn render_unified_point_table(
         .flex_shrink_0()
         .p_2()
         .rounded_md()
-        .bg(rgb(0x0b0f17))
+        .bg(rgb(0x111214))
         .border_1()
-        .border_color(rgb(0x1e293b))
+        .border_color(rgb(0x22252b))
         .gap_1()
         .child(
             div()
@@ -659,7 +672,7 @@ fn render_unified_point_table(
                     div()
                         .text_xs()
                         .font_semibold()
-                        .text_color(rgb(0xcbd5e1))
+                        .text_color(rgb(0xd0d4dc))
                         .child("模拟量（留空忽略）"),
                 )
                 .child(
@@ -763,14 +776,14 @@ fn render_unified_point_table(
                     .flex_shrink_0()
                     .p_2()
                     .rounded_md()
-                    .bg(rgb(0x0b0f17))
+                    .bg(rgb(0x111214))
                     .border_1()
-                    .border_color(rgb(0x1e293b))
+                    .border_color(rgb(0x22252b))
                     .gap_1()
                     .text_xs()
                     .child(
                         div()
-                            .text_color(rgb(0x94a3b8))
+                            .text_color(rgb(0x9ea4b0))
                             .child(format!(
                                 "当前运行旧点表: {} ({} 点)",
                                 table.source_name,
@@ -779,7 +792,7 @@ fn render_unified_point_table(
                     )
                     .child(
                         div()
-                            .text_color(rgb(0x38bdf8))
+                            .text_color(rgb(0x79c0b8))
                             .child("填好上方在线寄存器号后点击底部「应用生效」即可切换"),
                     ),
             );
@@ -801,14 +814,14 @@ fn render_unified_point_table(
             .flex_shrink_0()
             .p_2()
             .rounded_md()
-            .bg(rgb(0x0b0f17))
+            .bg(rgb(0x111214))
             .border_1()
-            .border_color(rgb(0x1e293b))
+            .border_color(rgb(0x22252b))
             .gap_1p5()
             .text_xs()
             .child(
                 div()
-                    .text_color(rgb(0x94a3b8))
+                    .text_color(rgb(0x9ea4b0))
                     .child(format!(
                         "已生效: {} ({} 点)",
                         table.source_name,
@@ -817,7 +830,7 @@ fn render_unified_point_table(
             )
             .child(
                 div()
-                    .text_color(rgb(0x38bdf8))
+                    .text_color(rgb(0x79c0b8))
                     .child(format!("FC03 合并读段: {}", range_text)),
             );
 
@@ -858,7 +871,7 @@ fn render_unified_point_table(
                     .flex_wrap()
                     .items_center()
                     .gap_1()
-                    .child(div().text_color(rgb(0x94a3b8)).child("线圈:"));
+                    .child(div().text_color(rgb(0x9ea4b0)).child("线圈:"));
                 for (si, (sig_key, sig_label)) in
                     [(on_key, "得电"), (off_key, "失电")].into_iter().enumerate()
                 {
@@ -918,7 +931,7 @@ fn render_unified_point_table(
             .gap_1p5()
             .pt_1()
             .border_t_1()
-            .border_color(rgb(0x1e293b))
+            .border_color(rgb(0x22252b))
             .child(
                 div()
                     .flex()
@@ -1008,7 +1021,7 @@ fn render_bitmap_slot_group(
                         .w(px(72.0))
                         .flex_shrink_0()
                         .text_xs()
-                        .text_color(rgb(0x94a3b8))
+                        .text_color(rgb(0x9ea4b0))
                         .child(label),
                 )
                 .child(drawer_input(
@@ -1027,7 +1040,7 @@ fn render_bitmap_slot_group(
                         .rounded_sm()
                         .bg(rgb(0x090d16))
                         .border_1()
-                        .border_color(rgb(0x1e293b))
+                        .border_color(rgb(0x22252b))
                         .text_xs()
                         .text_color(probe_color)
                         .overflow_hidden()
@@ -1071,7 +1084,7 @@ fn render_bitmap_slot_group(
             .pl_2()
             .py_1()
             .border_l_1()
-            .border_color(rgb(0x334155));
+            .border_color(rgb(0x333740));
 
         if override_cnt > 0 {
             rows = rows.child(
@@ -1083,7 +1096,7 @@ fn render_bitmap_slot_group(
                     .text_xs()
                     .child(
                         div()
-                            .text_color(rgb(0x7dd3fc))
+                            .text_color(rgb(0x9ad4ce))
                             .child(format!("已自定义 {} 个点位寄存器号", override_cnt)),
                     )
                     .child(
@@ -1136,7 +1149,7 @@ fn render_bitmap_slot_group(
                             .text_color(if is_overridden {
                                 rgb(0xfbbf24)
                             } else {
-                                rgb(0x94a3b8)
+                                rgb(0x9ea4b0)
                             })
                             .child(format!("{}#{}", idx, unit)),
                     )
@@ -1151,20 +1164,20 @@ fn render_bitmap_slot_group(
                             .px_1p5()
                             .py_0p5()
                             .rounded_sm()
-                            .bg(rgb(0x0f172a))
+                            .bg(rgb(0x181a1e))
                             .border_1()
                             .border_color(if active {
-                                rgb(0x38bdf8)
+                                rgb(0x79c0b8)
                             } else if is_overridden {
                                 rgb(0xf59e0b)
                             } else {
-                                rgb(0x334155)
+                                rgb(0x333740)
                             })
                             .text_xs()
                             .text_color(if eff_addr.is_empty() && !active {
-                                rgb(0x64748b)
+                                rgb(0x6e7582)
                             } else {
-                                rgb(0xf8fafc)
+                                rgb(0xf3f4f6)
                             })
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1217,7 +1230,7 @@ fn drawer_int_addr_row(
                 .w(px(72.0))
                 .flex_shrink_0()
                 .text_xs()
-                .text_color(rgb(0x94a3b8))
+                .text_color(rgb(0x9ea4b0))
                 .child(label),
         )
         .child(drawer_input(app, id, placeholder, field, 78.0, cx))
@@ -1229,7 +1242,7 @@ fn drawer_int_addr_row(
                 .rounded_sm()
                 .bg(rgb(0x090d16))
                 .border_1()
-                .border_color(rgb(0x1e293b))
+                .border_color(rgb(0x22252b))
                 .text_xs()
                 .text_color(probe_color)
                 .overflow_hidden()
@@ -1262,14 +1275,14 @@ fn drawer_input(
         .px_1p5()
         .py_1()
         .rounded_md()
-        .bg(rgb(0x0f172a))
+        .bg(rgb(0x181a1e))
         .border_1()
-        .border_color(if active { rgb(0x38bdf8) } else { rgb(0x334155) })
+        .border_color(if active { rgb(0x79c0b8) } else { rgb(0x333740) })
         .text_xs()
         .text_color(if raw_empty && !active {
-            rgb(0x64748b)
+            rgb(0x6e7582)
         } else {
-            rgb(0xf8fafc)
+            rgb(0xf3f4f6)
         })
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1303,7 +1316,7 @@ fn render_raw_registers_tab(
         .pt_2()
         .pb_1p5()
         .border_b_1()
-        .border_color(rgb(0x1e293b))
+        .border_color(rgb(0x22252b))
         .child(
             div()
                 .flex()
@@ -1394,7 +1407,7 @@ fn render_raw_registers_tab(
             .flex_wrap()
             .items_center()
             .gap_1()
-            .child(div().text_xs().text_color(rgb(0x94a3b8)).child("范围:"));
+            .child(div().text_xs().text_color(rgb(0x9ea4b0)).child("范围:"));
         for (preset_cnt, label) in [
             (31u16, "40001-40031"),
             (61u16, "..40061"),
@@ -1436,11 +1449,11 @@ fn render_raw_registers_tab(
                 div()
                     .p_2()
                     .rounded_md()
-                    .bg(rgb(0x0b1221))
+                    .bg(rgb(0x131519))
                     .border_1()
                     .border_color(rgb(0x1e2d4a))
                     .text_xs()
-                    .text_color(rgb(0x94a3b8))
+                    .text_color(rgb(0x9ea4b0))
                     .child(format!(
                         "尚未连接 PLC：联机后将自动读取 {}-{} 原始 Holding Register（可随时切换数值 / Bool 显示）",
                         RAW_SCAN_START, end_addr
@@ -1456,9 +1469,9 @@ fn render_raw_registers_tab(
                 None => "--".to_string(),
             };
             let val_color = match word_opt {
-                Some(w) if w != 0 => rgb(0x38bdf8),
-                Some(_) => rgb(0x94a3b8),
-                None => rgb(0x64748b),
+                Some(w) if w != 0 => rgb(0x79c0b8),
+                Some(_) => rgb(0x9ea4b0),
+                None => rgb(0x6e7582),
             };
 
             let mut row = div()
@@ -1468,12 +1481,12 @@ fn render_raw_registers_tab(
                 .px_2()
                 .py_1p5()
                 .rounded_md()
-                .bg(rgb(0x0b0f17))
+                .bg(rgb(0x111214))
                 .border_1()
                 .border_color(if word_opt.is_some_and(|w| w != 0) {
                     rgb(0x1e3a5f)
                 } else {
-                    rgb(0x1f2937)
+                    rgb(0x282b32)
                 })
                 .gap_1()
                 .child(
@@ -1501,11 +1514,11 @@ fn render_raw_registers_tab(
                                         .id(("raw-dec-minus", addr as usize))
                                         .px_1p5()
                                         .rounded_sm()
-                                        .bg(rgb(0x1e293b))
+                                        .bg(rgb(0x22252b))
                                         .border_1()
-                                        .border_color(rgb(0x334155))
+                                        .border_color(rgb(0x333740))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(0x334155)))
+                                        .hover(|s| s.bg(rgb(0x333740)))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.adjust_word(addr, -1, cx);
                                         }))
@@ -1516,11 +1529,11 @@ fn render_raw_registers_tab(
                                         .id(("raw-dec-plus", addr as usize))
                                         .px_1p5()
                                         .rounded_sm()
-                                        .bg(rgb(0x1e293b))
+                                        .bg(rgb(0x22252b))
                                         .border_1()
-                                        .border_color(rgb(0x334155))
+                                        .border_color(rgb(0x333740))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(0x334155)))
+                                        .hover(|s| s.bg(rgb(0x333740)))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.adjust_word(addr, 1, cx);
                                         }))
@@ -1542,10 +1555,10 @@ fn render_raw_registers_tab(
                             .text_center()
                             .text_xs()
                             .cursor_pointer()
-                            .bg(if is_on { rgb(0x0284c7) } else { rgb(0x111827) })
+                            .bg(if is_on { rgb(0x323741) } else { rgb(0x181a1e) })
                             .border_1()
-                            .border_color(if is_on { rgb(0x38bdf8) } else { rgb(0x1f2937) })
-                            .text_color(if is_on { rgb(0xf8fafc) } else { rgb(0x64748b) })
+                            .border_color(if is_on { rgb(0x79c0b8) } else { rgb(0x282b32) })
+                            .text_color(if is_on { rgb(0xf3f4f6) } else { rgb(0x6e7582) })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.flip_bit(addr, bit_pos, cx);
                             }))
@@ -1567,9 +1580,9 @@ fn render_raw_registers_tab(
                 .flex_shrink_0()
                 .p_2()
                 .rounded_md()
-                .bg(rgb(0x0b0f17))
+                .bg(rgb(0x111214))
                 .border_1()
-                .border_color(rgb(0x1f2937))
+                .border_color(rgb(0x282b32))
                 .gap_1p5()
                 .child(
                     div()
@@ -1590,7 +1603,7 @@ fn render_raw_registers_tab(
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
-                                .child(div().text_color(rgb(0x38bdf8)).child(
+                                .child(div().text_color(rgb(0x79c0b8)).child(
                                     if frame.is_preview {
                                         "--".to_string()
                                     } else {
@@ -1602,11 +1615,11 @@ fn render_raw_registers_tab(
                                         .id(("dec-minus", addr as usize))
                                         .px_1p5()
                                         .rounded_sm()
-                                        .bg(rgb(0x1e293b))
+                                        .bg(rgb(0x22252b))
                                         .border_1()
-                                        .border_color(rgb(0x334155))
+                                        .border_color(rgb(0x333740))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(0x334155)))
+                                        .hover(|s| s.bg(rgb(0x333740)))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.adjust_word(addr, -1, cx);
                                         }))
@@ -1617,11 +1630,11 @@ fn render_raw_registers_tab(
                                         .id(("dec-plus", addr as usize))
                                         .px_1p5()
                                         .rounded_sm()
-                                        .bg(rgb(0x1e293b))
+                                        .bg(rgb(0x22252b))
                                         .border_1()
-                                        .border_color(rgb(0x334155))
+                                        .border_color(rgb(0x333740))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(0x334155)))
+                                        .hover(|s| s.bg(rgb(0x333740)))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.adjust_word(addr, 1, cx);
                                         }))
@@ -1643,10 +1656,10 @@ fn render_raw_registers_tab(
                             .text_center()
                             .text_xs()
                             .cursor_pointer()
-                            .bg(if is_on { rgb(0x0284c7) } else { rgb(0x111827) })
+                            .bg(if is_on { rgb(0x323741) } else { rgb(0x181a1e) })
                             .border_1()
-                            .border_color(if is_on { rgb(0x38bdf8) } else { rgb(0x1f2937) })
-                            .text_color(if is_on { rgb(0xf8fafc) } else { rgb(0x64748b) })
+                            .border_color(if is_on { rgb(0x79c0b8) } else { rgb(0x282b32) })
+                            .text_color(if is_on { rgb(0xf3f4f6) } else { rgb(0x6e7582) })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.flip_bit(addr, bit_pos, cx);
                             }))
@@ -1662,9 +1675,9 @@ fn render_raw_registers_tab(
             div()
                 .p_3()
                 .rounded_md()
-                .bg(rgb(0x0b0f17))
+                .bg(rgb(0x111214))
                 .text_xs()
-                .text_color(rgb(0x64748b))
+                .text_color(rgb(0x6e7582))
                 .child("尚未应用除尘器点表；可切回「原始寄存器」直接监控原始 Holding Register。"),
         );
     }

@@ -9,11 +9,11 @@ use crate::history::HistoryRing;
 use crate::model::{BitBinding, BmsPointTable, ChamberSource, DecodedFrame, GroupSnapshot};
 use crate::ui::{BtnStyle, ICON_DISABLE_SVG, ICON_FOLD_SVG, PulseScopeApp, dark_btn};
 
-const ANALOG_COLORS: [u32; 6] = [0xf59e0b, 0x34d399, 0x818cf8, 0x38bdf8, 0xf472b6, 0xa78bfa];
+const ANALOG_COLORS: [u32; 6] = [0xf59e0b, 0x34d399, 0xd99b38, 0x79c0b8, 0xf472b6, 0xa78bfa];
 const MAX_ANALOG_TRACKS: usize = 6;
 
 const CHAMBER_BUS_PALETTE: [(u32, u32); 6] = [
-    (0x0c4a6e, 0x38bdf8), // cyan
+    (0x0c4a6e, 0x79c0b8), // cyan
     (0x3b0764, 0xa78bfa), // purple
     (0x064e3b, 0x34d399), // emerald
     (0x78350f, 0xfbbf24), // amber
@@ -205,7 +205,7 @@ fn build_tracks(table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<Tra
                 out.push(TrackDef {
                     key: format!("g{}:coil_off", gi),
                     label: format!("{} 失电", short),
-                    color: rgb(0x818cf8),
+                    color: rgb(0xd99b38),
                     is_analog: false,
                     live_text: if f.is_preview {
                         "--".into()
@@ -317,7 +317,7 @@ fn build_tracks(table: &BmsPointTable, schema: Option<&DecodedFrame>) -> Vec<Tra
             out.push(TrackDef {
                 key: format!("g{}:pulse", gi),
                 label: format!("{} 脉冲阀", short),
-                color: rgb(0x38bdf8),
+                color: rgb(0x79c0b8),
                 is_analog: false,
                 live_text: if f.is_preview {
                     "--".into()
@@ -446,11 +446,11 @@ fn track_icon_btn(
         .h(px(20.0))
         .rounded_sm()
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(0x1e293b)))
+        .hover(|s| s.bg(rgb(0x22252b)))
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
         })
-        .child(svg().data(icon_svg).size(px(12.0)).text_color(rgb(0x64748b)))
+        .child(svg().data(icon_svg).size(px(12.0)).text_color(rgb(0x6e7582)))
 }
 
 /// 同拍多阀上下叠加的绘制顺序：阀号大的在上、小的在下（低位阀靠底，高位阀靠顶）。
@@ -751,9 +751,9 @@ fn build_bus_label_overlay(
                             .text_size(px(font))
                             .font_semibold()
                             .text_color(if mismatch {
-                                rgb(0xf8fafc)
+                                rgb(0xf3f4f6)
                             } else {
-                                rgb(0x020617)
+                                rgb(0x111214)
                             })
                             .child(lbl),
                     );
@@ -843,7 +843,7 @@ fn build_bus_label_overlay(
                     .justify_center()
                     .text_xs()
                     .font_semibold()
-                    .text_color(rgb(0xf8fafc))
+                    .text_color(rgb(0xf3f4f6))
                     .child(text),
             );
         }
@@ -939,12 +939,7 @@ pub fn render_waveform(
     let plot_rect_for_move = plot_rect;
     let visible_count = visible_tracks.len();
 
-    let track_count = visible_tracks.len().max(1) as f32;
-    let panel_h = if expanded {
-        px((150.0 + track_count * 24.0).clamp(520.0, 720.0))
-    } else {
-        px((140.0 + track_count * 22.0).clamp(380.0, 600.0))
-    };
+    // 多波形面板取消固定限高：由外层 flex_1 动态填满实际工况下方全部剩余空间
 
     let empty_hint_for_body = empty_hint.clone();
     let mut controls = div()
@@ -1018,14 +1013,14 @@ pub fn render_waveform(
         format!("{}s", period_secs)
     };
     let win_border = if window_editing {
-        rgb(0x38bdf8)
+        rgb(0x79c0b8)
     } else {
-        rgb(0x334155)
+        rgb(0x333740)
     };
     let win_text_color = if window_editing {
-        rgb(0xf8fafc)
+        rgb(0xf3f4f6)
     } else {
-        rgb(0xcbd5e1)
+        rgb(0xd0d4dc)
     };
     controls = controls
         .child(
@@ -1038,11 +1033,11 @@ pub fn render_waveform(
                 .px_2()
                 .py_1()
                 .rounded_md()
-                .bg(rgb(0x0b1221))
+                .bg(rgb(0x131519))
                 .border_1()
                 .border_color(win_border)
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(0x131f36)))
+                .hover(|s| s.bg(rgb(0x20232a)))
                 .tooltip(|window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(
                         "坐标轴周期（秒）：点击直接输入任意正整数秒数（如 15 / 30 / 60 / 300），Enter 确认，Esc 取消",
@@ -1057,7 +1052,7 @@ pub fn render_waveform(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0x64748b))
+                        .text_color(rgb(0x6e7582))
                         .child("坐标轴周期"),
                 )
                 .child(
@@ -1071,7 +1066,7 @@ pub fn render_waveform(
         .child(
             dark_btn(
                 "wave-expand",
-                if expanded { "标准高度" } else { "放大波形" },
+                if expanded { "恢复工况" } else { "放大波形" },
                 if expanded {
                     BtnStyle::Primary
                 } else {
@@ -1097,14 +1092,14 @@ pub fn render_waveform(
         .id("waveform-panel")
         .flex()
         .flex_col()
-        .flex_shrink_0()
+        .flex_1()
+        .min_h(px(180.0))
         .w_full()
-        .h(panel_h)
         .p_3()
         .rounded_lg()
-        .bg(rgb(0x111827))
+        .bg(rgb(0x181a1e))
         .border_1()
-        .border_color(rgb(0x1f2937))
+        .border_color(rgb(0x282b32))
         .gap_1p5()
         .child(
             div()
@@ -1147,13 +1142,13 @@ pub fn render_waveform(
             .px_2()
             .py_1()
             .rounded_md()
-            .bg(rgb(0x0b1221))
+            .bg(rgb(0x131519))
             .border_1()
             .border_color(rgb(0x1e2d4a))
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x64748b))
+                    .text_color(rgb(0x6e7582))
                     .child(format!("已折叠({}):", folded_list.len())),
             );
 
@@ -1169,19 +1164,19 @@ pub fn render_waveform(
                     .px_2()
                     .py_0p5()
                     .rounded_sm()
-                    .bg(rgb(0x131f36))
+                    .bg(rgb(0x20232a))
                     .border_1()
                     .border_color(rgb(0x2e4470))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x1e293b)))
+                    .hover(|s| s.bg(rgb(0x22252b)))
                     .text_xs()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.folded_tracks.remove(&key);
                         cx.notify();
                     }))
                     .child(div().text_color(t.color).child(t.label.clone()))
-                    .child(div().text_color(rgb(0x94a3b8)).child(t.live_text.clone()))
-                    .child(div().text_color(rgb(0x38bdf8)).child("+")),
+                    .child(div().text_color(rgb(0x9ea4b0)).child(t.live_text.clone()))
+                    .child(div().text_color(rgb(0x79c0b8)).child("+")),
             );
         }
 
@@ -1214,7 +1209,7 @@ pub fn render_waveform(
                 .items_center()
                 .justify_center()
                 .text_xs()
-                .text_color(rgb(0x64748b))
+                .text_color(rgb(0x6e7582))
                 .child(if table.is_empty() {
                     "待连接 / 待配置"
                 } else {
@@ -1269,7 +1264,7 @@ pub fn render_waveform(
                 .gap_1()
                 .px_1()
                 .rounded_sm()
-                .bg(rgb(0x0b1221))
+                .bg(rgb(0x131519))
                 .child(
                     div()
                         .flex()
@@ -1290,7 +1285,7 @@ pub fn render_waveform(
                             div()
                                 .flex_shrink_0()
                                 .text_xs()
-                                .text_color(rgb(0x94a3b8))
+                                .text_color(rgb(0x9ea4b0))
                                 .child(t.live_text.clone()),
                         ),
                 )
@@ -1311,7 +1306,7 @@ pub fn render_waveform(
         tick_row = tick_row.child(
             div()
                 .text_xs()
-                .text_color(rgb(0x94a3b8))
+                .text_color(rgb(0x9ea4b0))
                 .child(tick_label),
         );
     }
@@ -1325,16 +1320,16 @@ pub fn render_waveform(
         .h(px(18.0))
         .pt_0p5()
         .border_t_1()
-        .border_color(rgb(0x1e293b))
+        .border_color(rgb(0x22252b))
         .child(
             div()
                 .w(px(260.0))
                 .flex_shrink_0()
                 .text_xs()
                 .text_color(if hover_ts_str.is_some() {
-                    rgb(0x38bdf8)
+                    rgb(0x79c0b8)
                 } else {
-                    rgb(0x64748b)
+                    rgb(0x6e7582)
                 })
                 .child(match hover_ts_str {
                     Some(ts) => format!("悬停 {}", ts),
@@ -1439,21 +1434,21 @@ fn render_waveform_empty_body(
                 .w(px(44.0))
                 .h(px(44.0))
                 .rounded_full()
-                .bg(rgb(0x131f36))
+                .bg(rgb(0x20232a))
                 .border_1()
                 .border_color(rgb(0x1e2d4a))
                 .child(
                     svg()
                         .data(ICON_WAVE_PLACEHOLDER_SVG)
                         .size(px(22.0))
-                        .text_color(rgb(0x64748b)),
+                        .text_color(rgb(0x6e7582)),
                 ),
         )
         .child(
             div()
                 .text_sm()
                 .font_semibold()
-                .text_color(rgb(0xcbd5e1))
+                .text_color(rgb(0xd0d4dc))
                 .child(title),
         )
         .child(
@@ -1461,7 +1456,7 @@ fn render_waveform_empty_body(
                 .max_w(px(560.0))
                 .text_center()
                 .text_xs()
-                .text_color(rgb(0x94a3b8))
+                .text_color(rgb(0x9ea4b0))
                 .child(desc),
         );
 
@@ -1470,7 +1465,7 @@ fn render_waveform_empty_body(
             body_col = body_col.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x64748b))
+                    .text_color(rgb(0x6e7582))
                     .child(inspect_summary),
             );
         }
@@ -1496,7 +1491,7 @@ fn render_waveform_empty_body(
         .rounded_md()
         .bg(rgb(0x090d16))
         .border_1()
-        .border_color(rgb(0x131f36))
+        .border_color(rgb(0x20232a))
         .overflow_hidden()
         .px_4()
         .py_3()
@@ -1589,7 +1584,7 @@ fn paint_tracks(
                         if conf {
                             Some((rgb(0x881337), rgb(0xf43f5e)))
                         } else if all_off {
-                            Some((rgb(0x1e1b4b), rgb(0x818cf8)))
+                            Some((rgb(0x262118), rgb(0xd99b38)))
                         } else {
                             None
                         }
@@ -1658,7 +1653,7 @@ fn paint_tracks(
                             if g.coil_conflict {
                                 Some((rgb(0x881337), rgb(0xf43f5e)))
                             } else if g.coil_off_all_high {
-                                Some((rgb(0x1e1b4b), rgb(0x818cf8)))
+                                Some((rgb(0x262118), rgb(0xd99b38)))
                             } else {
                                 None
                             }
@@ -1730,7 +1725,7 @@ fn paint_tracks(
                 // 逻辑分析仪分色总线块：每切换箱体自动换色 + 顶部高亮条 + 清晰竖向切换边界
                 window.paint_quad(fill(
                     Bounds::new(point(plot_x, cur_y), size(plot_w, track_h)),
-                    rgb(0x0f172a),
+                    rgb(0x181a1e),
                 ));
                 let mut prev_ch = 0u16;
                 for (idx, f) in frames.iter().enumerate() {
@@ -1761,7 +1756,7 @@ fn paint_tracks(
                     } else {
                         window.paint_quad(fill(
                             Bounds::new(point(x, cur_y + track_h - px(3.0)), size(w, px(1.5))),
-                            rgb(0x334155),
+                            rgb(0x333740),
                         ));
                     }
                     prev_ch = ch;
@@ -1770,11 +1765,11 @@ fn paint_tracks(
             TrackKind::GroupPulse(gi) => {
                 window.paint_quad(fill(
                     Bounds::new(point(plot_x, cur_y), size(plot_w, track_h)),
-                    rgb(0x0f172a),
+                    rgb(0x181a1e),
                 ));
                 window.paint_quad(fill(
                     Bounds::new(point(plot_x, cur_y + track_h - px(1.0)), size(plot_w, px(1.0))),
-                    rgb(0x1e293b),
+                    rgb(0x22252b),
                 ));
                 // 柱宽统一为整拍宽度，相邻拍首尾相接（无间隔切换自然连成一片），
                 // 只有停顿拍才留空隙；Bitmap 同拍多阀上下叠加，每条阀带高度固定，
@@ -1826,7 +1821,7 @@ fn paint_tracks(
                     let c = if mismatch {
                         rgb(0xf43f5e)
                     } else {
-                        rgb(0x38bdf8)
+                        rgb(0x79c0b8)
                     };
                     let (rel_x, raw_w) = axis.span_px(frames, start, end, plot_w_f);
                     let x = plot_x + px(rel_x);
@@ -1863,7 +1858,7 @@ fn paint_tracks(
                                     point(x, band_top + band_h - px(1.0)),
                                     size(run_w, px(1.0)),
                                 ),
-                                rgb(0x0284c7),
+                                rgb(0x323741),
                             ));
                         }
                     }
@@ -1886,7 +1881,7 @@ fn paint_tracks(
                             let seg_h = dash.min(bottom_y - dy);
                             window.paint_quad(fill(
                                 Bounds::new(point(line_x, dy), size(px(1.0), seg_h)),
-                                rgb(0x0f172a),
+                                rgb(0x181a1e),
                             ));
                             dy += dash + gap_dash;
                         }
@@ -1902,7 +1897,7 @@ fn paint_tracks(
         let gx = plot_x + px(plot_w_f * frac);
         window.paint_quad(fill(
             Bounds::new(point(gx, bounds.origin.y), size(px(1.0), bounds.size.height)),
-            rgba(0x33415544),
+            rgba(0x33374044),
         ));
     }
 
@@ -1912,7 +1907,7 @@ fn paint_tracks(
             let hx = plot_x + px(rel_x + raw_w * 0.5);
             window.paint_quad(fill(
                 Bounds::new(point(hx, bounds.origin.y), size(px(1.0), bounds.size.height)),
-                rgba(0xe2e8f0aa),
+                rgba(0xe6e8ecaa),
             ));
         }
     }
@@ -1932,7 +1927,7 @@ fn paint_analog(
     max_v: f32,
     color: Rgba,
 ) {
-    window.paint_quad(fill(Bounds::new(point(x0, y0), size(w, h)), rgb(0x0f172a)));
+    window.paint_quad(fill(Bounds::new(point(x0, y0), size(w, h)), rgb(0x181a1e)));
     if frames.len() < 2 {
         return;
     }
@@ -1967,7 +1962,7 @@ fn paint_digital_track(
     frames: &[DecodedFrame],
     state_color: impl Fn(&DecodedFrame) -> Option<(Rgba, Rgba)>,
 ) {
-    window.paint_quad(fill(Bounds::new(point(x0, y0), size(w, h)), rgb(0x0f172a)));
+    window.paint_quad(fill(Bounds::new(point(x0, y0), size(w, h)), rgb(0x181a1e)));
     let plot_w_f = f32::from(w);
     for (idx, f) in frames.iter().enumerate() {
         let (rel_x, raw_w) = axis.sample_px(frames, idx, plot_w_f);
@@ -1988,7 +1983,7 @@ fn paint_digital_track(
                     point(x, y0 + h - px(3.0)),
                     size(bar_w, px(1.5)),
                 ),
-                rgb(0x334155),
+                rgb(0x333740),
             ));
         }
     }

@@ -225,7 +225,7 @@ fn render_timing_strip(
             .min_w(px(160.0))
             .p_2()
             .rounded_md()
-            .bg(rgb(0x0b1221))
+            .bg(rgb(0x131519))
             .border_1()
             .border_color(rgb(0x1e2d4a))
             .gap_1()
@@ -236,15 +236,15 @@ fn render_timing_strip(
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(div().text_xs().text_color(rgb(0x94a3b8)).child(title))
+                    .child(div().text_xs().text_color(rgb(0x9ea4b0)).child(title))
                     .child(
                         div()
                             .px_1p5()
                             .py_0p5()
                             .rounded_sm()
-                            .bg(rgb(0x131f36))
+                            .bg(rgb(0x20232a))
                             .text_xs()
-                            .text_color(rgb(0xcbd5e1))
+                            .text_color(rgb(0xd0d4dc))
                             .child(badge),
                     ),
             )
@@ -255,7 +255,7 @@ fn render_timing_strip(
                     .text_color(val_color)
                     .child(val),
             )
-            .child(div().text_xs().text_color(rgb(0x64748b)).child(sub))
+            .child(div().text_xs().text_color(rgb(0x6e7582)).child(sub))
     };
 
     let mut strip = div()
@@ -271,7 +271,7 @@ fn render_timing_strip(
             "实测".into(),
             v_pulse,
             s_pulse,
-            rgb(0x38bdf8),
+            rgb(0x79c0b8),
         ))
         .child(stat_card(
             if has_offline {
@@ -369,9 +369,9 @@ pub fn render_empty_schematic(
         .justify_center()
         .p_6()
         .rounded_lg()
-        .bg(rgb(0x111827))
+        .bg(rgb(0x181a1e))
         .border_1()
-        .border_color(rgb(0x1f2937))
+        .border_color(rgb(0x282b32))
         .gap_3()
         .child(
             div()
@@ -385,15 +385,15 @@ pub fn render_empty_schematic(
                         .px_2()
                         .py_0p5()
                         .rounded_sm()
-                        .bg(rgb(0x1e293b))
+                        .bg(rgb(0x22252b))
                         .text_xs()
-                        .text_color(rgb(0x94a3b8))
+                        .text_color(rgb(0x9ea4b0))
                         .child(badge),
                 ),
         )
-        .child(div().text_xs().text_color(rgb(0x94a3b8)).child(desc))
+        .child(div().text_xs().text_color(rgb(0x9ea4b0)).child(desc))
         .child(buttons)
-        .child(div().text_xs().text_color(rgb(0x64748b)).child(status_line.to_string()))
+        .child(div().text_xs().text_color(rgb(0x6e7582)).child(status_line.to_string()))
 }
 
 /// 引导跳转到诊断抽屉「点表」页（关闭/启用分组、查看解析明细）
@@ -522,19 +522,19 @@ fn render_point_table_guide(
                         .rounded_full()
                         .bg(rgb(0x0c4a6e))
                         .border_1()
-                        .border_color(rgb(0x0ea5e9))
+                        .border_color(rgb(0x79c0b8))
                         .child(
                             svg()
                                 .data(ICON_ONBOARD_SVG)
                                 .size(px(24.0))
-                                .text_color(rgb(0x7dd3fc)),
+                                .text_color(rgb(0x9ad4ce)),
                         ),
                 )
                 .child(
                     div()
                         .text_base()
                         .font_semibold()
-                        .text_color(rgb(0xf8fafc))
+                        .text_color(rgb(0xf3f4f6))
                         .child(title),
                 )
                 .child(
@@ -542,7 +542,7 @@ fn render_point_table_guide(
                         .max_w(px(620.0))
                         .text_center()
                         .text_xs()
-                        .text_color(rgb(0x94a3b8))
+                        .text_color(rgb(0x9ea4b0))
                         .child(desc),
                 ),
         )
@@ -565,7 +565,7 @@ fn render_default_enabled_banner(
         .px_3()
         .py_1p5()
         .rounded_md()
-        .bg(rgb(0x0b1221))
+        .bg(rgb(0x131519))
         .border_1()
         .border_color(rgb(0x1e2d4a))
         .text_xs()
@@ -588,7 +588,7 @@ fn render_default_enabled_banner(
                 )
                 .child(
                     div()
-                        .text_color(rgb(0xcbd5e1))
+                        .text_color(rgb(0xd0d4dc))
                         .child("点表加载后全部分组默认已启用，现场不用的分组请到「诊断抽屉 → 点表」中关闭。"),
                 ),
         )
@@ -620,15 +620,15 @@ pub fn render_schematic(
                 .px_1p5()
                 .py_0p5()
                 .rounded_sm()
-                .bg(rgb(0x1e293b))
-                .text_color(rgb(0x94a3b8))
+                .bg(rgb(0x22252b))
+                .text_color(rgb(0x9ea4b0))
                 .child("结构预览 · 未连接 PLC"),
         );
     }
     if let Some(run) = frame.running {
         left_vals = left_vals.child(
             div()
-                .text_color(if run { rgb(0x34d399) } else { rgb(0x94a3b8) })
+                .text_color(if run { rgb(0x34d399) } else { rgb(0x9ea4b0) })
                 .child(if run { "除尘器: 运行中" } else { "除尘器: 停机" }),
         );
     }
@@ -655,7 +655,7 @@ pub fn render_schematic(
         } else if is_limit {
             (rgb(0x064e3b), rgb(0x10b981), rgb(0xd1fae5))
         } else {
-            (rgb(0x1e1b4b), rgb(0x6366f1), rgb(0xc7d2fe))
+            (rgb(0x262118), rgb(0xd99b38), rgb(0xf5d08a))
         };
         left_vals = left_vals.child(
             div()
@@ -670,21 +670,24 @@ pub fn render_schematic(
         );
     }
 
+    // 固定单行高度防止模拟量数值位数跳变导致上区高度抖动
     let header = div()
         .flex()
         .flex_row()
         .flex_shrink_0()
+        .h(px(30.0))
         .items_center()
         .justify_between()
         .gap_3()
         .pb_2()
         .border_b_1()
-        .border_color(rgb(0x1e293b))
+        .border_color(rgb(0x22252b))
+        .overflow_hidden()
         .child(left_vals)
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(0x94a3b8))
+                .text_color(rgb(0x9ea4b0))
                 .child(if frame.is_preview {
                     "点击「连接」开始实时采集".to_string()
                 } else {
@@ -764,18 +767,18 @@ pub fn render_schematic(
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
-                                .bg(rgb(0x0b1221))
+                                .bg(rgb(0x131519))
                                 .border_1()
                                 .border_color(rgb(0x1e2d4a))
                                 .text_xs()
-                                .text_color(rgb(0x7dd3fc))
+                                .text_color(rgb(0x9ad4ce))
                                 .child(badge)
                         })),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0x64748b))
+                        .text_color(rgb(0x6e7582))
                         .child({
                             let vc = group
                                 .chambers
@@ -802,10 +805,10 @@ pub fn render_schematic(
                         .rounded_sm()
                         .text_center()
                         .text_xs()
-                        .bg(if ch.active_online { rgb(0x0284c7) } else { rgb(0x0b0f17) })
+                        .bg(if ch.active_online { rgb(0x323741) } else { rgb(0x111214) })
                         .border_1()
-                        .border_color(if ch.active_online { rgb(0x38bdf8) } else { rgb(0x1f2937) })
-                        .text_color(if ch.active_online { rgb(0xf8fafc) } else { rgb(0x64748b) })
+                        .border_color(if ch.active_online { rgb(0x79c0b8) } else { rgb(0x282b32) })
+                        .text_color(if ch.active_online { rgb(0xf3f4f6) } else { rgb(0x6e7582) })
                         .child(format!("{}#", ch.num)),
                 );
             }
@@ -822,10 +825,10 @@ pub fn render_schematic(
                         .rounded_sm()
                         .text_center()
                         .text_xs()
-                        .bg(if firing { rgb(0x0ea5e9) } else { rgb(0x0b0f17) })
+                        .bg(if firing { rgb(0x79c0b8) } else { rgb(0x111214) })
                         .border_1()
-                        .border_color(if firing { rgb(0x7dd3fc) } else { rgb(0x1f2937) })
-                        .text_color(if firing { rgb(0x020617) } else { rgb(0x64748b) })
+                        .border_color(if firing { rgb(0x9ad4ce) } else { rgb(0x282b32) })
+                        .text_color(if firing { rgb(0x111214) } else { rgb(0x6e7582) })
                         .child(format!("V{}", v_num)),
                 );
             }
@@ -833,7 +836,7 @@ pub fn render_schematic(
             g_box = g_box.child(ch_strip);
             if valve_count > 0 {
                 g_box = g_box
-                    .child(div().text_xs().text_color(rgb(0x64748b)).child("共用脉冲阀:"))
+                    .child(div().text_xs().text_color(rgb(0x6e7582)).child("共用脉冲阀:"))
                     .child(v_strip);
             }
             scroll_body = scroll_body.child(g_box);
@@ -848,7 +851,7 @@ pub fn render_schematic(
         let mut grid = div().flex().flex_row().flex_wrap().items_start().gap_1p5();
         for ch in &group.chambers {
             let border = if frame.is_preview {
-                rgb(0x1f2937)
+                rgb(0x282b32)
             } else if ch.action_limit_mismatch {
                 // 动作与限位稳态不一致：优先用醒目告警色标出箱体卡片
                 rgb(0xf43f5e)
@@ -857,8 +860,8 @@ pub fn render_schematic(
                     PoppetState::Conflict => rgb(0xf43f5e),
                     PoppetState::Closed => rgb(0xf97316),
                     PoppetState::Transition => rgb(0xfbbf24),
-                    _ if ch.active_online => rgb(0x38bdf8),
-                    _ => rgb(0x1f2937),
+                    _ if ch.active_online => rgb(0x79c0b8),
+                    _ => rgb(0x282b32),
                 }
             };
 
@@ -868,7 +871,7 @@ pub fn render_schematic(
                 .w(px(148.0))
                 .p_1p5()
                 .rounded_md()
-                .bg(rgb(0x0b0f17))
+                .bg(rgb(0x111214))
                 .border_1()
                 .border_color(border)
                 .gap_1();
@@ -885,9 +888,9 @@ pub fn render_schematic(
                     .child(
                         div()
                             .text_color(if active_v.is_some() {
-                                rgb(0x38bdf8)
+                                rgb(0x79c0b8)
                             } else {
-                                rgb(0x475569)
+                                rgb(0x464c58)
                             })
                             .child(if frame.is_preview {
                                 "待机".into()
@@ -926,13 +929,13 @@ pub fn render_schematic(
                 // 1. 线圈独立行（仅当点表含得电/失电时显示）
                 if has_coil {
                     let (lbl, bg_c) = if frame.is_preview {
-                        ("线圈待机", rgb(0x1e293b))
+                        ("线圈待机", rgb(0x22252b))
                     } else {
                         match ch.coil_state {
                             PoppetState::Closed => ("得电", rgb(0x7c2d12)),
                             PoppetState::Transition => ("线圈00", rgb(0x78350f)),
                             PoppetState::Conflict => ("冲突11", rgb(0x881337)),
-                            _ => ("失电", rgb(0x1e1b4b)),
+                            _ => ("失电", rgb(0x262118)),
                         }
                     };
                     let sub = if frame.is_preview {
@@ -966,7 +969,7 @@ pub fn render_schematic(
                 // 2. 限位独立行（仅当点表含开到位/关到位/上下限时显示）
                 if has_limit {
                     let (lbl, bg_c) = if frame.is_preview {
-                        ("限位待机", rgb(0x1e293b))
+                        ("限位待机", rgb(0x22252b))
                     } else {
                         match ch.limit_state {
                             PoppetState::Closed => ("关到位", rgb(0x7c2d12)),
@@ -1027,9 +1030,9 @@ pub fn render_schematic(
                             .px_1()
                             .py_0p5()
                             .rounded_sm()
-                            .bg(if active_cmd { rgb(0x78350f) } else { rgb(0x131f36) })
+                            .bg(if active_cmd { rgb(0x78350f) } else { rgb(0x20232a) })
                             .text_xs()
-                            .text_color(if active_cmd { rgb(0xfef3c7) } else { rgb(0x94a3b8) })
+                            .text_color(if active_cmd { rgb(0xfef3c7) } else { rgb(0x9ea4b0) })
                             .child("命令")
                             .child(sub),
                     );
@@ -1046,8 +1049,8 @@ pub fn render_schematic(
                             .rounded_sm()
                             .text_center()
                             .text_xs()
-                            .bg(if vl.firing { rgb(0x0ea5e9) } else { rgb(0x1e293b) })
-                            .text_color(if vl.firing { rgb(0x020617) } else { rgb(0x64748b) })
+                            .bg(if vl.firing { rgb(0x79c0b8) } else { rgb(0x22252b) })
+                            .text_color(if vl.firing { rgb(0x111214) } else { rgb(0x6e7582) })
                             .child(format!("{}", vl.num)),
                     );
                 }
@@ -1064,13 +1067,13 @@ pub fn render_schematic(
         .id("schematic-panel")
         .flex()
         .flex_col()
-        .flex_1()
-        .min_h(px(0.0))
+        .flex_shrink_0()
+        .max_h(px(460.0))
         .p_3()
         .rounded_lg()
-        .bg(rgb(0x111827))
+        .bg(rgb(0x181a1e))
         .border_1()
-        .border_color(rgb(0x1f2937))
+        .border_color(rgb(0x282b32))
         .overflow_hidden()
         .child(header)
         .child(scroll_body);
@@ -1083,7 +1086,7 @@ pub fn render_schematic(
                 .flex_shrink_0()
                 .pt_2()
                 .border_t_1()
-                .border_color(rgb(0x1e293b))
+                .border_color(rgb(0x22252b))
                 .child(render_timing_strip(
                     timing,
                     frame.is_preview,

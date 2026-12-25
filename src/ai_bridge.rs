@@ -78,12 +78,15 @@ impl AiBridge {
         }
     }
 
-    pub fn export_to_file(&self, path: &Path) -> Result<()> {
-        let content = self
-            .snapshot_json
+    pub fn snapshot_json_string(&self) -> String {
+        self.snapshot_json
             .read()
             .map(|s| s.clone())
-            .unwrap_or_else(|_| "{}".to_string());
+            .unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn export_to_file(&self, path: &Path) -> Result<()> {
+        let content = self.snapshot_json_string();
         std::fs::write(path, content)
             .with_context(|| format!("写入快照文件失败: {}", path.display()))?;
         Ok(())

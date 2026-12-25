@@ -29,8 +29,9 @@ use crate::model::{
 };
 use crate::poller::{PollerCmd, PollerEvent, RAW_SCAN_DEFAULT_COUNT, RAW_SCAN_MAX_COUNT, RAW_SCAN_START, list_serial_ports, spawn_poller};
 use crate::recorder::{
-    REC_VERSION, RecHeader, RecSession, default_recording_path, format_rel_ms,
-    playback_step_wait_ms,
+    ProjectEntry, REC_VERSION, RecHeader, RecSession, default_recording_path_for,
+    export_project_bundle, format_rel_ms, playback_step_wait_ms, project_dir_for,
+    pulsescope_projects_root, scan_projects,
 };
 use crate::wizard::{PointSlotKind, WizardProfile};
 
@@ -77,6 +78,8 @@ pub enum EditField {
     WaveWindow,
     /// 回放 Modbus TCP 模拟信号源监听地址（如 127.0.0.1:5201 / 0.0.0.0:5201）
     SimBindAddr,
+    /// 配置引导：除尘器完整名称（必填）
+    WizBaghouseName,
     /// 配置引导：第 N 路名称 / 规模 / 寄存器地址
     WizLaneName(usize),
     WizChamberCount(usize),
@@ -110,11 +113,11 @@ pub fn dark_btn(
     style: BtnStyle,
 ) -> Stateful<Div> {
     let (bg, border, fg, hover_bg) = match style {
-        BtnStyle::Normal => (rgb(0x1e293b), rgb(0x334155), rgb(0xe2e8f0), rgb(0x334155)),
-        BtnStyle::Primary => (rgb(0x0284c7), rgb(0x38bdf8), rgb(0xf8fafc), rgb(0x0369a1)),
-        BtnStyle::Success => (rgb(0x065f46), rgb(0x10b981), rgb(0xd1fae5), rgb(0x047857)),
-        BtnStyle::Danger => (rgb(0x881337), rgb(0xf43f5e), rgb(0xfecdd3), rgb(0x9f1239)),
-        BtnStyle::Ghost => (rgb(0x0f172a), rgb(0x1e293b), rgb(0x94a3b8), rgb(0x1e293b)),
+        BtnStyle::Normal => (rgb(0x22252b), rgb(0x333740), rgb(0xe6e8ec), rgb(0x2a2e36)),
+        BtnStyle::Primary => (rgb(0x323741), rgb(0x4b5260), rgb(0xf3f4f6), rgb(0x3d4350)),
+        BtnStyle::Success => (rgb(0x143326), rgb(0x2f8f63), rgb(0x86efac), rgb(0x1a4232)),
+        BtnStyle::Danger => (rgb(0x3d1822), rgb(0xc84b63), rgb(0xfecdd3), rgb(0x4f1e2b)),
+        BtnStyle::Ghost => (rgb(0x181a1e), rgb(0x282b32), rgb(0x9ea4b0), rgb(0x22252b)),
     };
 
     div()
@@ -150,6 +153,9 @@ pub const ICON_FOLD_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" wi
 /// 不启用轨道图标 SVG（圆圈斜杠 / 禁用）
 pub const ICON_DISABLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/></svg>"##;
 
+/// 收起右侧诊断抽屉图标 SVG（panel-right-close）
+pub const ICON_COLLAPSE_DRAWER_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/><path d="m8 9 3 3-3 3"/></svg>"##;
+
 /// 纯图标按钮（带悬停提示），用于诊断抽屉顶部工具位
 pub fn icon_btn(
     id: impl Into<ElementId>,
@@ -158,11 +164,11 @@ pub fn icon_btn(
     style: BtnStyle,
 ) -> Stateful<Div> {
     let (bg, border, fg, hover_bg) = match style {
-        BtnStyle::Normal => (rgb(0x1e293b), rgb(0x334155), rgb(0xe2e8f0), rgb(0x334155)),
-        BtnStyle::Primary => (rgb(0x0284c7), rgb(0x38bdf8), rgb(0xf8fafc), rgb(0x0369a1)),
-        BtnStyle::Success => (rgb(0x065f46), rgb(0x10b981), rgb(0xd1fae5), rgb(0x047857)),
-        BtnStyle::Danger => (rgb(0x881337), rgb(0xf43f5e), rgb(0xfecdd3), rgb(0x9f1239)),
-        BtnStyle::Ghost => (rgb(0x0f172a), rgb(0x1e293b), rgb(0x94a3b8), rgb(0x1e293b)),
+        BtnStyle::Normal => (rgb(0x22252b), rgb(0x333740), rgb(0xe6e8ec), rgb(0x2a2e36)),
+        BtnStyle::Primary => (rgb(0x323741), rgb(0x4b5260), rgb(0xf3f4f6), rgb(0x3d4350)),
+        BtnStyle::Success => (rgb(0x143326), rgb(0x2f8f63), rgb(0x86efac), rgb(0x1a4232)),
+        BtnStyle::Danger => (rgb(0x3d1822), rgb(0xc84b63), rgb(0xfecdd3), rgb(0x4f1e2b)),
+        BtnStyle::Ghost => (rgb(0x181a1e), rgb(0x282b32), rgb(0x9ea4b0), rgb(0x22252b)),
     };
     div()
         .id(id)
@@ -260,6 +266,15 @@ pub struct PulseScopeApp {
     pub sim_server: Option<ModbusSimHandle>,
     /// 模拟源客户端连入/断开唤醒通道（回放暂停时也能即时刷新顶栏连接数）
     pub sim_wake_tx: mpsc::UnboundedSender<()>,
+    // 顶部三区浮层状态（项目菜单 / 回放下拉 / 模拟输出地址配置）
+    pub show_project_popover: bool,
+    pub show_playback_popover: bool,
+    pub show_sim_popover: bool,
+    pub scanned_projects: Vec<ProjectEntry>,
+    pub selected_playback_project: Option<String>,
+    // 通讯异常去重：连续失败仅首次写流水，后续只更新状态栏重试计数
+    pub last_conn_log_state: Option<ConnState>,
+    pub comm_retry_count: u32,
 }
 
 const BAUD_RATES: [u32; 6] = [4800, 9600, 19200, 38400, 57600, 115200];
@@ -351,6 +366,8 @@ impl PulseScopeApp {
                                 return;
                             }
                             app.conn_state = ConnState::Connected;
+                            app.comm_retry_count = 0;
+                            app.last_conn_log_state = Some(ConnState::Connected);
                             if app.table.is_empty()
                                 && frame.groups.is_empty()
                                 && frame.analogs.is_empty()
@@ -373,12 +390,22 @@ impl PulseScopeApp {
                                 return;
                             }
                             app.conn_state = st;
-                            app.status_line = msg.clone();
-                            app.history.push_info(
-                                chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
-                                msg,
-                            );
-                            app.log_scroll_handle.scroll_to_bottom();
+                            if st == ConnState::Error
+                                && app.last_conn_log_state == Some(ConnState::Error)
+                            {
+                                app.comm_retry_count = app.comm_retry_count.saturating_add(1);
+                                app.status_line =
+                                    format!("{} (连续重试第 {} 次)", msg, app.comm_retry_count);
+                            } else {
+                                app.comm_retry_count = if st == ConnState::Error { 1 } else { 0 };
+                                app.last_conn_log_state = Some(st);
+                                app.status_line = msg.clone();
+                                app.history.push_info(
+                                    chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+                                    msg,
+                                );
+                                app.log_scroll_handle.scroll_to_bottom();
+                            }
                         }
                         PollerEvent::Status(msg) => {
                             if app.is_playback() {
@@ -487,6 +514,13 @@ impl PulseScopeApp {
             sim_bind_input: "127.0.0.1:5201".to_string(),
             sim_server: None,
             sim_wake_tx,
+            show_project_popover: false,
+            show_playback_popover: false,
+            show_sim_popover: false,
+            scanned_projects: Vec::new(),
+            selected_playback_project: None,
+            last_conn_log_state: None,
+            comm_retry_count: 0,
         };
         let _ = app.cmd_tx.send(PollerCmd::SetRawScan(Some((
             RAW_SCAN_START,
@@ -559,6 +593,11 @@ impl PulseScopeApp {
                     self.wave_window_input = self.wave_period_secs.to_string();
                 }
                 self.editing_field = None;
+            } else if self.show_project_popover
+                || self.show_playback_popover
+                || self.show_sim_popover
+            {
+                self.close_all_popovers();
             } else if self.show_wizard_modal {
                 self.close_wizard(cx);
             } else if self.show_conn_modal {
@@ -655,7 +694,10 @@ impl PulseScopeApp {
             _ => {}
         }
         if let Some(ch_str) = ev.keystroke.key_char.as_deref() {
-            let is_text_name = matches!(field, EditField::WizLaneName(_) | EditField::WizAnalogName(_));
+            let is_text_name = matches!(
+                field,
+                EditField::WizBaghouseName | EditField::WizLaneName(_) | EditField::WizAnalogName(_)
+            );
             for c in ch_str.chars() {
                 if c.is_control() || (!is_text_name && !c.is_ascii()) {
                     continue;
@@ -683,7 +725,9 @@ impl PulseScopeApp {
                     | EditField::WizPulseAddr(_)
                     | EditField::WizPointAddr(_, _, _)
                     | EditField::WizAnalogAddr(_) => c.is_ascii_digit(),
-                    EditField::WizLaneName(_) | EditField::WizAnalogName(_) => !c.is_control(),
+                    EditField::WizBaghouseName
+                    | EditField::WizLaneName(_)
+                    | EditField::WizAnalogName(_) => !c.is_control(),
                 };
                 if allowed {
                     let max_len = if field == EditField::WaveWindow { 5 } else { 48 };
@@ -729,6 +773,7 @@ impl PulseScopeApp {
         let lane_count = self.wizard_profile.lanes.len();
         let mut order: Vec<EditField> = Vec::new();
         if self.wizard_step == 0 {
+            order.push(EditField::WizBaghouseName);
             for i in 0..lane_count {
                 order.push(EditField::WizLaneName(i));
                 order.push(EditField::WizChamberCount(i));
@@ -797,6 +842,7 @@ impl PulseScopeApp {
             EditField::TimeoutMs => Some(&mut self.timeout_ms_str),
             EditField::WaveWindow => Some(&mut self.wave_window_input),
             EditField::SimBindAddr => Some(&mut self.sim_bind_input),
+            EditField::WizBaghouseName => Some(&mut self.wizard_profile.baghouse_name),
             EditField::WizLaneName(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.name),
             EditField::WizChamberCount(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.chamber_count),
             EditField::WizValveCount(i) => self.wizard_profile.lanes.get_mut(i).map(|l| &mut l.valve_count),
@@ -827,6 +873,7 @@ impl PulseScopeApp {
             EditField::TimeoutMs => Some(&self.timeout_ms_str),
             EditField::WaveWindow => Some(&self.wave_window_input),
             EditField::SimBindAddr => Some(&self.sim_bind_input),
+            EditField::WizBaghouseName => Some(&self.wizard_profile.baghouse_name),
             EditField::WizLaneName(i) => self.wizard_profile.lanes.get(i).map(|l| l.name.as_str()),
             EditField::WizChamberCount(i) => self.wizard_profile.lanes.get(i).map(|l| l.chamber_count.as_str()),
             EditField::WizValveCount(i) => self.wizard_profile.lanes.get(i).map(|l| l.valve_count.as_str()),
@@ -902,6 +949,13 @@ impl PulseScopeApp {
     /// 锁定信号类型与路数规模，关闭弹窗并自动打开右侧「点表」抽屉供手写寄存器号。
     pub fn finish_wizard_structure(&mut self, cx: &mut Context<Self>) {
         self.editing_field = None;
+        if let Err(err) = self.wizard_profile.validate_baghouse_name() {
+            self.wizard_error = Some(err.to_string());
+            self.wizard_step = 0;
+            self.editing_field = Some(EditField::WizBaghouseName);
+            cx.notify();
+            return;
+        }
         if let Err(err) = self.wizard_profile.validate_structure() {
             self.wizard_error = Some(err.to_string());
             cx.notify();
@@ -1209,7 +1263,16 @@ impl PulseScopeApp {
                         }
                         cx.notify();
                     } else {
+                        let stem_name = path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().trim().to_string())
+                            .unwrap_or_default();
                         self.apply_table(next_table, cx);
+                        if self.wizard_profile.baghouse_name.trim().is_empty()
+                            && !stem_name.is_empty()
+                        {
+                            self.wizard_profile.baghouse_name = stem_name;
+                        }
                     }
                 }
                 Err(err) => {
@@ -1474,12 +1537,183 @@ impl PulseScopeApp {
         }
     }
 
-    pub fn toggle_sim_server(&mut self, cx: &mut Context<Self>) {
-        if !self.is_playback() {
-            self.status_line = "仅回放模式下支持开启模拟信号源".into();
-            cx.notify();
-            return;
+    pub fn close_all_popovers(&mut self) {
+        self.show_project_popover = false;
+        self.show_playback_popover = false;
+        self.show_sim_popover = false;
+    }
+
+    pub fn current_baghouse_name(&self) -> String {
+        let trimmed = self.wizard_profile.baghouse_name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
         }
+        let src = self.table.source_name.trim();
+        if !src.is_empty() {
+            let stripped = src
+                .strip_suffix(".xlsx")
+                .or_else(|| src.strip_suffix(".xls"))
+                .unwrap_or(src)
+                .trim();
+            if !stripped.is_empty() {
+                return stripped.to_string();
+            }
+        }
+        "未命名除尘器".to_string()
+    }
+
+    pub fn refresh_projects(&mut self) {
+        self.scanned_projects = scan_projects();
+        let cur = self.current_baghouse_name();
+        let keep_valid = self.selected_playback_project.as_ref().is_some_and(|sel| {
+            self.scanned_projects.iter().any(|p| p.name == *sel)
+        });
+        if !keep_valid {
+            if self.scanned_projects.iter().any(|p| p.name == cur) {
+                self.selected_playback_project = Some(cur);
+            } else {
+                self.selected_playback_project =
+                    self.scanned_projects.first().map(|p| p.name.clone());
+            }
+        }
+    }
+
+    pub fn toggle_project_popover(&mut self, cx: &mut Context<Self>) {
+        let next = !self.show_project_popover;
+        self.close_all_popovers();
+        self.show_project_popover = next;
+        if next {
+            self.refresh_projects();
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_playback_popover(&mut self, cx: &mut Context<Self>) {
+        let next = !self.show_playback_popover;
+        self.close_all_popovers();
+        self.show_playback_popover = next;
+        if next {
+            self.refresh_projects();
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_sim_popover(&mut self, cx: &mut Context<Self>) {
+        let next = !self.show_sim_popover;
+        self.close_all_popovers();
+        self.show_sim_popover = next;
+        cx.notify();
+    }
+
+    pub fn start_new_project(&mut self, cx: &mut Context<Self>) {
+        self.close_all_popovers();
+        self.wizard_profile = WizardProfile::default_single();
+        self.wizard_structure_locked = false;
+        self.wizard_lane_idx = 0;
+        self.wizard_step = 0;
+        self.wizard_error = None;
+        self.show_wizard_modal = true;
+        self.show_conn_modal = false;
+        self.editing_field = Some(EditField::WizBaghouseName);
+        self.sync_wizard_probe(cx);
+        cx.notify();
+    }
+
+    pub fn switch_to_project(&mut self, proj: ProjectEntry, cx: &mut Context<Self>) {
+        self.close_all_popovers();
+        let mut cfg_path: Option<PathBuf> = None;
+        let mut xlsx_path: Option<PathBuf> = None;
+        if let Ok(rd) = std::fs::read_dir(&proj.dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext == "json" && cfg_path.is_none() {
+                    cfg_path = Some(path);
+                } else if (ext == "xlsx" || ext == "xls") && xlsx_path.is_none() {
+                    xlsx_path = Some(path);
+                }
+            }
+        }
+        if let Some(cfg) = cfg_path.as_ref() {
+            match std::fs::read_to_string(cfg)
+                .map_err(|e| anyhow::anyhow!(e))
+                .and_then(|s| WizardProfile::from_json(&s))
+            {
+                Ok(mut profile) => {
+                    if profile.baghouse_name.trim().is_empty() {
+                        profile.baghouse_name = proj.name.clone();
+                    }
+                    self.wizard_profile = profile;
+                    self.wizard_structure_locked = true;
+                    self.wizard_lane_idx = 0;
+                    if self
+                        .wizard_profile
+                        .to_point_table(self.point_dict.as_ref())
+                        .is_ok()
+                    {
+                        self.apply_wizard_profile(cx);
+                    } else {
+                        self.status_line = format!("已切换项目「{}」，可在点表抽屉核对地址", proj.name);
+                        cx.notify();
+                    }
+                    return;
+                }
+                Err(err) => {
+                    self.status_line = format!("载入项目配置失败: {}", err);
+                }
+            }
+        }
+        if let Some(xlsx) = xlsx_path.as_ref() {
+            match load_bms_excel(xlsx) {
+                Ok(next_table) => {
+                    self.apply_table(next_table, cx);
+                    self.wizard_profile.baghouse_name = proj.name.clone();
+                    self.status_line = format!("已切换除尘器项目: {}", proj.name);
+                    cx.notify();
+                    return;
+                }
+                Err(err) => {
+                    self.status_line = format!("载入项目点位表失败: {}", err);
+                }
+            }
+        } else {
+            self.wizard_profile.baghouse_name = proj.name.clone();
+            self.status_line = format!("已切换除尘器项目: {}", proj.name);
+        }
+        cx.notify();
+    }
+
+    pub fn export_current_project(&mut self, cx: &mut Context<Self>) {
+        self.close_all_popovers();
+        self.sync_ai_bridge();
+        let name = self.current_baghouse_name();
+        let parent = rfd::FileDialog::new()
+            .set_directory(pulsescope_projects_root())
+            .pick_folder();
+        let Some(parent_dir) = parent else {
+            return;
+        };
+        let cfg_json = self.wizard_profile.to_json();
+        let snap_json = self.ai_bridge.snapshot_json_string();
+        match export_project_bundle(&name, &self.table, &cfg_json, &snap_json, &parent_dir) {
+            Ok(out_dir) => {
+                self.status_line = format!("已整包导出除尘器项目: {}", out_dir.display());
+            }
+            Err(err) => {
+                self.status_line = format!("项目整包导出失败: {}", err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_sim_server(&mut self, cx: &mut Context<Self>) {
         if self.sim_server.is_some() {
             self.stop_sim_server();
             cx.notify();
@@ -1490,7 +1724,7 @@ impl PulseScopeApp {
         }
         let bind = self.sim_bind_input.trim().to_string();
         if bind.is_empty() {
-            self.status_line = "请输入有效的模拟监听地址（例如 127.0.0.1:5201）".into();
+            self.status_line = "请输入有效的模拟输出监听地址（例如 127.0.0.1:5201）".into();
             cx.notify();
             return;
         }
@@ -1501,14 +1735,16 @@ impl PulseScopeApp {
         });
         match ModbusSimHandle::start_with_waker(&bind, regs, Some(waker)) {
             Ok(handle) => {
+                let mode_str = if self.is_playback() { "回放帧" } else { "实时 PLC" };
                 self.status_line = format!(
-                    "已启动 Modbus TCP 模拟信号源: {}（外部设备可直连读 FC03）",
-                    handle.bind_addr()
+                    "已开启 Modbus TCP 模拟输出: {}（转发{}寄存器，外部主站可直连读 FC03）",
+                    handle.bind_addr(),
+                    mode_str
                 );
                 self.sim_server = Some(handle);
             }
             Err(err) => {
-                self.status_line = format!("启动模拟源失败: {}", err);
+                self.status_line = format!("启动模拟输出失败: {}", err);
             }
         }
         cx.notify();
@@ -1539,7 +1775,9 @@ impl PulseScopeApp {
             self.paused = false;
             let _ = self.cmd_tx.send(PollerCmd::SetPaused(false));
         }
-        let path = default_recording_path();
+        let baghouse_name = self.current_baghouse_name();
+        let path = default_recording_path_for(&baghouse_name);
+        let event_name = format!("{} 录制", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
         let poll_ms = match &self.source {
             SourceConfig::ModbusTcp { poll_ms, .. }
             | SourceConfig::ModbusRtu { poll_ms, .. } => *poll_ms,
@@ -1552,6 +1790,8 @@ impl PulseScopeApp {
             poll_ms,
             mismatch_timeout_ms: self.history.mismatch_timeout_ms,
             table: (!self.table.is_empty()).then(|| self.table.clone()),
+            baghouse_name,
+            event_name,
         };
         self.rec_path = Some(path.clone());
         let _ = self.cmd_tx.send(PollerCmd::StartRecording { path, header });
@@ -1559,10 +1799,18 @@ impl PulseScopeApp {
     }
 
     pub fn open_playback_dialog(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("PulseScope 录制文件", &["psrec"])
-            .pick_file()
-        {
+        self.close_all_popovers();
+        let default_dir = project_dir_for(&self.current_baghouse_name()).join("recordings");
+        let mut dialog = rfd::FileDialog::new().add_filter("PulseScope 录制文件", &["psrec"]);
+        if default_dir.exists() {
+            dialog = dialog.set_directory(default_dir);
+        } else {
+            let root = pulsescope_projects_root();
+            if root.exists() {
+                dialog = dialog.set_directory(root);
+            }
+        }
+        if let Some(path) = dialog.pick_file() {
             self.start_playback_from_path(path, cx);
         }
     }
@@ -1590,6 +1838,12 @@ impl PulseScopeApp {
         self.allow_live_write = false;
         let _ = self.cmd_tx.send(PollerCmd::SetAllowLiveWrite(false));
         self.show_conn_modal = false;
+        self.close_all_popovers();
+        if !session.header.baghouse_name.trim().is_empty()
+            && self.wizard_profile.baghouse_name.trim().is_empty()
+        {
+            self.wizard_profile.baghouse_name = session.header.baghouse_name.clone();
+        }
 
         // 若当前工作区无点表且录制文件附带完整点表快照，自动恢复点表与告警宽限，并同步给 poller
         if self.table.is_empty() {
@@ -1975,9 +2229,9 @@ impl PulseScopeApp {
             .gap_2()
             .h(px(36.0))
             .px_4()
-            .bg(rgb(0x111827))
+            .bg(rgb(0x181a1e))
             .border_b_1()
-            .border_color(rgb(0x312e81))
+            .border_color(rgb(0x3a2a14))
             .child(
                 dark_btn(
                     "pb-play-pause",
@@ -2072,12 +2326,12 @@ impl PulseScopeApp {
                                         point(bounds.origin.x, track_y),
                                         size(bounds.size.width, track_h),
                                     ),
-                                    rgb(0x1e293b),
+                                    rgb(0x22252b),
                                 ));
                                 let fill_w = px(f32::from(bounds.size.width) * ratio);
                                 window.paint_quad(fill(
                                     Bounds::new(point(bounds.origin.x, track_y), size(fill_w, track_h)),
-                                    rgb(0x6366f1),
+                                    rgb(0xd99b38),
                                 ));
                                 let max_thumb_off = (f32::from(bounds.size.width) - 10.0).max(0.0);
                                 let thumb_x = bounds.origin.x
@@ -2085,7 +2339,7 @@ impl PulseScopeApp {
                                 let thumb_y = bounds.origin.y + (bounds.size.height - px(14.0)) * 0.5;
                                 window.paint_quad(fill(
                                     Bounds::new(point(thumb_x, thumb_y), size(px(10.0), px(14.0))),
-                                    rgb(0xe0e7ff),
+                                    rgb(0xfde6b8),
                                 ));
                             },
                         )
@@ -2096,7 +2350,7 @@ impl PulseScopeApp {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xc7d2fe))
+                    .text_color(rgb(0xf5d08a))
                     .child(format!(
                         "{} / {} · {}/{}",
                         format_rel_ms(cur_ms),
@@ -2202,7 +2456,7 @@ impl PulseScopeApp {
                     .w(px(90.0))
                     .text_right()
                     .text_xs()
-                    .text_color(rgb(0x94a3b8))
+                    .text_color(rgb(0x9ea4b0))
                     .child(label),
             )
             .child(
@@ -2213,9 +2467,9 @@ impl PulseScopeApp {
                     .px_2p5()
                     .py_1p5()
                     .rounded_md()
-                    .bg(rgb(0x0b0f17))
+                    .bg(rgb(0x111214))
                     .border_1()
-                    .border_color(if active { rgb(0x38bdf8) } else { rgb(0x334155) })
+                    .border_color(if active { rgb(0x79c0b8) } else { rgb(0x333740) })
                     .text_xs()
                     .text_color(rgb(0xf8fafc))
                     .cursor_pointer()
@@ -2248,7 +2502,7 @@ impl PulseScopeApp {
                             .w(px(90.0))
                             .text_right()
                             .text_xs()
-                            .text_color(rgb(0x94a3b8))
+                            .text_color(rgb(0x9ea4b0))
                             .child("通讯协议"),
                     )
                     .child(
@@ -2354,7 +2608,7 @@ impl PulseScopeApp {
                                 .w(px(90.0))
                                 .text_right()
                                 .text_xs()
-                                .text_color(rgb(0x94a3b8))
+                                .text_color(rgb(0x9ea4b0))
                                 .child("串口参数"),
                         )
                         .child(
@@ -2454,7 +2708,7 @@ impl PulseScopeApp {
                 div()
                     .pl(px(102.0))
                     .text_xs()
-                    .text_color(rgb(0x64748b))
+                    .text_color(rgb(0x6e7582))
                     .child("点击输入框可直接键盘输入 · Tab 切换下一项 · Esc 关闭"),
             );
 
@@ -2465,16 +2719,16 @@ impl PulseScopeApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x020617cc))
+            .bg(rgba(0x090a0ccc))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .w(px(500.0))
                     .rounded_lg()
-                    .bg(rgb(0x111827))
+                    .bg(rgb(0x181a1e))
                     .border_1()
-                    .border_color(rgb(0x334155))
+                    .border_color(rgb(0x333740))
                     .overflow_hidden()
                     .child(
                         div()
@@ -2484,9 +2738,9 @@ impl PulseScopeApp {
                             .justify_between()
                             .px_4()
                             .py_3()
-                            .bg(rgb(0x0f172a))
+                            .bg(rgb(0x181a1e))
                             .border_b_1()
-                            .border_color(rgb(0x1e293b))
+                            .border_color(rgb(0x22252b))
                             .child(div().text_sm().font_semibold().child("PLC 通讯连接配置"))
                             .child(
                                 dark_btn("m-close-x", "关闭", BtnStyle::Ghost).on_click(cx.listener(
@@ -2508,9 +2762,9 @@ impl PulseScopeApp {
                             .gap_2()
                             .px_4()
                             .py_3()
-                            .bg(rgb(0x0f172a))
+                            .bg(rgb(0x181a1e))
                             .border_t_1()
-                            .border_color(rgb(0x1e293b))
+                            .border_color(rgb(0x22252b))
                             .child(
                                 dark_btn("m-cancel", "取消", BtnStyle::Normal).on_click(cx.listener(
                                     |this, _, _, cx| {
@@ -2529,6 +2783,466 @@ impl PulseScopeApp {
                             }),
                     ),
             )
+    }
+
+    fn render_project_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        let cur_name = self.current_baghouse_name();
+        let cur_dir = project_dir_for(&cur_name);
+
+        let mut list = div().flex().flex_col().gap_1();
+        if self.scanned_projects.is_empty() {
+            list = list.child(
+                div()
+                    .px_2()
+                    .py_1p5()
+                    .text_xs()
+                    .text_color(rgb(0x6e7582))
+                    .child("暂无已归档项目，完成配置引导或录制后自动归档"),
+            );
+        } else {
+            for (idx, proj) in self.scanned_projects.iter().enumerate() {
+                let is_cur = proj.name == cur_name;
+                let proj_clone = proj.clone();
+                list = list.child(
+                    div()
+                        .id(("proj-switch-item", idx))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(if is_cur { rgb(0x22252b) } else { rgb(0x181a1e) })
+                        .border_1()
+                        .border_color(if is_cur { rgb(0x4b5260) } else { rgb(0x282b32) })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x2a2e36)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.switch_to_project(proj_clone.clone(), cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(rgb(0xe6e8ec))
+                                .truncate()
+                                .child(proj.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x6e7582))
+                                .child(format!(
+                                    "{} 录制{}",
+                                    proj.events.len(),
+                                    if proj.has_table { " · 已存点表" } else { "" }
+                                )),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .id("project-popover-card")
+            .absolute()
+            .top(px(46.0))
+            .left(px(16.0))
+            .w(px(288.0))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2p5()
+            .rounded_lg()
+            .bg(rgb(0x181a1e))
+            .border_1()
+            .border_color(rgb(0x333740))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .pb_1p5()
+                    .border_b_1()
+                    .border_color(rgb(0x282b32))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(rgb(0xe6e8ec))
+                            .truncate()
+                            .child(cur_name),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x6e7582))
+                            .truncate()
+                            .child(cur_dir.display().to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        dark_btn("pop-proj-wizard", "配置引导 / 修改当前除尘器", BtnStyle::Normal)
+                            .w_full()
+                            .justify_start()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_all_popovers();
+                                this.open_wizard(cx);
+                            })),
+                    )
+                    .child(
+                        dark_btn("pop-proj-export", "导出当前项目（点表+配置+录制+快照）", BtnStyle::Normal)
+                            .w_full()
+                            .justify_start()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.export_current_project(cx);
+                            })),
+                    )
+                    .child(
+                        dark_btn("pop-proj-new", "+ 新建除尘器项目", BtnStyle::Ghost)
+                            .w_full()
+                            .justify_start()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_new_project(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .pt_1p5()
+                    .border_t_1()
+                    .border_color(rgb(0x282b32))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x9ea4b0))
+                            .child(format!("已保存项目 ({})", self.scanned_projects.len())),
+                    )
+                    .child(list),
+            )
+            .into_any_element()
+    }
+
+    fn render_playback_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        let selected_name = self
+            .selected_playback_project
+            .clone()
+            .or_else(|| self.scanned_projects.first().map(|p| p.name.clone()));
+
+        let mut proj_pills = div().flex().flex_row().flex_wrap().items_center().gap_1();
+        for (idx, proj) in self.scanned_projects.iter().enumerate() {
+            let active = selected_name.as_deref() == Some(proj.name.as_str());
+            let name_clone = proj.name.clone();
+            proj_pills = proj_pills.child(
+                dark_btn(
+                    ("pb-proj-pill", idx),
+                    format!("{} ({})", proj.name, proj.events.len()),
+                    if active {
+                        BtnStyle::Primary
+                    } else {
+                        BtnStyle::Ghost
+                    },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_playback_project = Some(name_clone.clone());
+                    cx.notify();
+                })),
+            );
+        }
+
+        let active_proj = selected_name
+            .as_deref()
+            .and_then(|n| self.scanned_projects.iter().find(|p| p.name == n));
+
+        let mut event_list = div()
+            .id("pb-pop-events-scroll")
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .max_h(px(300.0))
+            .overflow_y_scroll();
+
+        if let Some(proj) = active_proj {
+            if proj.events.is_empty() {
+                event_list = event_list.child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgb(0x131519))
+                        .text_xs()
+                        .text_color(rgb(0x6e7582))
+                        .child("该项目下暂无录制事件，联机后点击顶栏「● 录制」自动归档。"),
+                );
+            } else {
+                for (idx, ev) in proj.events.iter().enumerate() {
+                    let ev_path = ev.path.clone();
+                    let meta = format!(
+                        "{} · {} · {} 帧 · {}",
+                        ev.started_at,
+                        format_rel_ms(ev.duration_ms),
+                        ev.frames,
+                        ev.source
+                    );
+                    event_list = event_list.child(
+                        div()
+                            .id(("pb-ev-card", idx))
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(0x131519))
+                            .border_1()
+                            .border_color(rgb(0x282b32))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x22252b)).border_color(rgb(0x4b5260)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_playback_from_path(ev_path.clone(), cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(rgb(0xe6e8ec))
+                                            .truncate()
+                                            .child(ev.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0xd99b38))
+                                            .child("▶ 回放"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x6e7582))
+                                    .truncate()
+                                    .child(meta),
+                            ),
+                    );
+                }
+            }
+        } else {
+            event_list = event_list.child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0x131519))
+                    .text_xs()
+                    .text_color(rgb(0x6e7582))
+                    .child("尚未扫描到除尘器项目录制，可直接点击下方打开外部 .psrec 文件。"),
+            );
+        }
+
+        div()
+            .id("playback-popover-card")
+            .absolute()
+            .top(px(46.0))
+            .left(px(300.0))
+            .w(px(320.0))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2p5()
+            .rounded_lg()
+            .bg(rgb(0x181a1e))
+            .border_1()
+            .border_color(rgb(0x333740))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(rgb(0xe6e8ec))
+                            .child("历史录制事件"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x6e7582))
+                            .child("按时间倒序 · 点击即播"),
+                    ),
+            )
+            .child(proj_pills)
+            .child(event_list)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .pt_1p5()
+                    .border_t_1()
+                    .border_color(rgb(0x282b32))
+                    .child(
+                        dark_btn("pb-pop-export", "导出当前项目", BtnStyle::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.export_current_project(cx);
+                            })),
+                    )
+                    .child(
+                        dark_btn("pb-pop-open-ext", "打开外部 .psrec...", BtnStyle::Normal)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_playback_dialog(cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_sim_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        let sim_on = self.sim_server.is_some();
+        let sim_clients = self
+            .sim_server
+            .as_ref()
+            .map(|s| s.client_count())
+            .unwrap_or(0);
+        let editing_sim = self.editing_field == Some(EditField::SimBindAddr);
+        let addr_display = if editing_sim {
+            format!("{}|", self.sim_bind_input)
+        } else {
+            self.sim_bind_input.clone()
+        };
+
+        let mut addr_input = div()
+            .id("pop-sim-addr-input")
+            .w_full()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0x131519))
+            .border_1()
+            .border_color(if editing_sim {
+                rgb(0x79c0b8)
+            } else {
+                rgb(0x333740)
+            })
+            .text_xs()
+            .text_color(rgb(0xe6e8ec))
+            .child(addr_display);
+        if !sim_on {
+            addr_input = addr_input.cursor_pointer().on_click(cx.listener(
+                |this, _, window, cx| {
+                    this.editing_field = Some(EditField::SimBindAddr);
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                },
+            ));
+        }
+
+        div()
+            .id("sim-popover-card")
+            .absolute()
+            .top(px(46.0))
+            .right(px(120.0))
+            .w(px(248.0))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2p5()
+            .rounded_lg()
+            .bg(rgb(0x181a1e))
+            .border_1()
+            .border_color(rgb(0x333740))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(rgb(0xe6e8ec))
+                            .child("Modbus TCP 模拟输出"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if sim_on {
+                                rgb(0x34d399)
+                            } else {
+                                rgb(0x6e7582)
+                            })
+                            .child(if sim_on {
+                                format!("运行中 · {} 连接", sim_clients)
+                            } else {
+                                "已关闭".to_string()
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x9ea4b0))
+                    .child("在线或回放时均可对外输出当前寄存器（FC03）"),
+            )
+            .child(addr_input)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        dark_btn("sim-preset-local", "127.0.0.1:5201", BtnStyle::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.sim_server.is_none() {
+                                    this.sim_bind_input = "127.0.0.1:5201".into();
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        dark_btn("sim-preset-any", "0.0.0.0:5201", BtnStyle::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.sim_server.is_none() {
+                                    this.sim_bind_input = "0.0.0.0:5201".into();
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                dark_btn(
+                    "pop-sim-toggle",
+                    if sim_on { "停止模拟输出" } else { "启动模拟输出" },
+                    if sim_on {
+                        BtnStyle::Danger
+                    } else {
+                        BtnStyle::Success
+                    },
+                )
+                .w_full()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_sim_server(cx))),
+            )
+            .into_any_element()
     }
 
 }
@@ -2552,42 +3266,20 @@ impl Render for PulseScopeApp {
                     .or_else(|| preview_frame(render_table, self.view_idx))
             };
 
-        let (badge_bg, badge_border, badge_fg, badge_text) = if let Some(pb) = self.playback.as_ref()
-        {
-            (
-                rgb(0x312e81),
-                rgb(0x818cf8),
-                rgb(0xe0e7ff),
-                format!("回放中 · {}", pb.file_name),
-            )
-        } else {
-            match self.conn_state {
-                ConnState::Connected => (
-                    rgb(0x064e3b),
-                    rgb(0x10b981),
-                    rgb(0xd1fae5),
-                    format!("已连接 · {}", self.source.summary()),
-                ),
-                ConnState::Connecting => (
-                    rgb(0x78350f),
-                    rgb(0xf59e0b),
-                    rgb(0xfef3c7),
-                    format!("连接中 · {}", self.source.summary()),
-                ),
-                ConnState::Error => (
-                    rgb(0x881337),
-                    rgb(0xf43f5e),
-                    rgb(0xfecdd3),
-                    format!("通讯异常 · {}", self.source.summary()),
-                ),
-                ConnState::Disconnected => (
-                    rgb(0x1e293b),
-                    rgb(0x475569),
-                    rgb(0x94a3b8),
-                    "未连接".into(),
-                ),
-            }
-        };
+        let baghouse_label = self.current_baghouse_name();
+        let sim_on = self.sim_server.is_some();
+        let sim_clients = self
+            .sim_server
+            .as_ref()
+            .map(|s| s.client_count())
+            .unwrap_or(0);
+        let sim_port_badge = self
+            .sim_bind_input
+            .rsplit(':')
+            .next()
+            .filter(|p| !p.is_empty())
+            .map(|p| format!(":{}", p))
+            .unwrap_or_else(|| ":5201".to_string());
 
         // 单一数据驱动视图不显示任何预设切换标签
         let mut view_tabs = div().flex().flex_row().items_center().gap_1p5();
@@ -2603,7 +3295,329 @@ impl Render for PulseScopeApp {
             );
         }
 
-        // 单行极简顶栏
+        // 左区：品牌 + 除尘器项目菜单
+        let left_zone = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_bold()
+                    .text_color(rgb(0xe6e8ec))
+                    .child("PulseScope"),
+            )
+            .child(
+                dark_btn(
+                    "top-project-btn",
+                    format!("{} ⌄", baghouse_label),
+                    if self.show_project_popover {
+                        BtnStyle::Primary
+                    } else {
+                        BtnStyle::Normal
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_project_popover(cx))),
+            )
+            .child(view_tabs);
+
+        // 中区：采集连接 / 录制 / 回放核心工作流
+        let mut center_zone = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5();
+
+        if is_playback {
+            let pb_name = self
+                .playback
+                .as_ref()
+                .map(|p| p.file_name.clone())
+                .unwrap_or_default();
+            center_zone = center_zone
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(0x3a2a14))
+                        .border_1()
+                        .border_color(rgb(0xd99b38))
+                        .text_xs()
+                        .text_color(rgb(0xfde6b8))
+                        .child(format!("回放中 · {}", pb_name)),
+                )
+                .child(
+                    dark_btn(
+                        "top-playback-btn",
+                        "切换事件 ⌄",
+                        if self.show_playback_popover {
+                            BtnStyle::Primary
+                        } else {
+                            BtnStyle::Normal
+                        },
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_playback_popover(cx))),
+                )
+                .child(
+                    dark_btn("top-exit-playback", "退出回放", BtnStyle::Danger)
+                        .on_click(cx.listener(|this, _, _, cx| this.stop_playback(cx))),
+                );
+        } else {
+            if !is_active {
+                // 未连接态：高对比灰白主 CTA（清晰引导首次连接，无 AI 霓虹蓝）
+                center_zone = center_zone.child(
+                    div()
+                        .id("top-conn-cta")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(0xe6e8ec))
+                        .border_1()
+                        .border_color(rgb(0xe6e8ec))
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(rgb(0x111214))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0xffffff)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_all_popovers();
+                            this.show_conn_modal = true;
+                            if this.show_wizard_modal {
+                                this.close_wizard(cx);
+                            }
+                            cx.notify();
+                        }))
+                        .child("连接 PLC ⌄"),
+                );
+            } else {
+                // 已连接 / 连接中 / 异常态：分裂式 [● target ⌄ | 断开]
+                let (dot_color, conn_bg, conn_bd, conn_fg) = match self.conn_state {
+                    ConnState::Connected => (
+                        rgb(0x34d399),
+                        rgb(0x143326),
+                        rgb(0x2f8f63),
+                        rgb(0xd1fae5),
+                    ),
+                    ConnState::Connecting => (
+                        rgb(0xd99b38),
+                        rgb(0x3a2a14),
+                        rgb(0xd99b38),
+                        rgb(0xfde6b8),
+                    ),
+                    ConnState::Error => (
+                        rgb(0xf43f5e),
+                        rgb(0x3d1822),
+                        rgb(0xc84b63),
+                        rgb(0xfecdd3),
+                    ),
+                    ConnState::Disconnected => (
+                        rgb(0x6e7582),
+                        rgb(0x22252b),
+                        rgb(0x333740),
+                        rgb(0x9ea4b0),
+                    ),
+                };
+                center_zone = center_zone.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(conn_bd)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("top-conn-split-cfg")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2p5()
+                                .py_1()
+                                .bg(conn_bg)
+                                .text_xs()
+                                .text_color(conn_fg)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_all_popovers();
+                                    this.show_conn_modal = !this.show_conn_modal;
+                                    if this.show_conn_modal && this.show_wizard_modal {
+                                        this.close_wizard(cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(dot_color),
+                                )
+                                .child(format!("{} ⌄", self.source.summary())),
+                        )
+                        .child(
+                            div()
+                                .id("top-conn-split-disc")
+                                .px_2()
+                                .py_1()
+                                .bg(rgb(0x22252b))
+                                .border_l_1()
+                                .border_color(conn_bd)
+                                .text_xs()
+                                .text_color(rgb(0xfecdd3))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x3d1822)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.disconnect_now(cx);
+                                }))
+                                .child("断开"),
+                        ),
+                );
+            }
+
+            if is_active {
+                let rec_label = if self.rec_active {
+                    format!("■ 停止 {}", format_rel_ms(self.rec_duration_ms))
+                } else {
+                    "● 录制".to_string()
+                };
+                center_zone = center_zone
+                    .child(
+                        dark_btn(
+                            "top-rec-toggle",
+                            rec_label,
+                            if self.rec_active {
+                                BtnStyle::Danger
+                            } else {
+                                BtnStyle::Normal
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx))),
+                    )
+                    .child(
+                        dark_btn(
+                            "top-pause",
+                            if self.paused { "继续" } else { "暂停" },
+                            if self.paused {
+                                BtnStyle::Primary
+                            } else {
+                                BtnStyle::Ghost
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
+                    );
+            }
+
+            center_zone = center_zone.child(
+                dark_btn(
+                    "top-playback-btn",
+                    "▶ 回放 ⌄",
+                    if self.show_playback_popover {
+                        BtnStyle::Primary
+                    } else {
+                        BtnStyle::Normal
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_playback_popover(cx))),
+            );
+        }
+
+        // 右区：模拟输出硬开关 + 端口配置，以及右侧「寄存器·流水」抽屉开关
+        let sim_group = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(if sim_on {
+                rgb(0x2f8f63)
+            } else {
+                rgb(0x333740)
+            })
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("top-sim-switch")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .bg(if sim_on { rgb(0x143326) } else { rgb(0x22252b) })
+                    .text_xs()
+                    .text_color(if sim_on { rgb(0x86efac) } else { rgb(0xd0d4dc) })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sim_server(cx)))
+                    .child(if sim_on {
+                        format!("模拟输出 ● {}", sim_clients)
+                    } else {
+                        "模拟输出 ○".to_string()
+                    }),
+            )
+            .child(
+                div()
+                    .id("top-sim-port-btn")
+                    .px_1p5()
+                    .py_1()
+                    .bg(rgb(0x181a1e))
+                    .border_l_1()
+                    .border_color(if sim_on {
+                        rgb(0x2f8f63)
+                    } else {
+                        rgb(0x333740)
+                    })
+                    .text_xs()
+                    .text_color(rgb(0x9ea4b0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x2a2e36)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sim_popover(cx)))
+                    .child(sim_port_badge),
+            );
+
+        let drawer_label = format!("寄存器·流水 ({})", self.history.logs.len());
+        let right_zone = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .child(sim_group)
+            .child(
+                icon_btn(
+                    "top-ai-snap",
+                    ICON_AI_SNAPSHOT_SVG,
+                    "导出 AI 诊断快照 (JSON)",
+                    BtnStyle::Ghost,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.export_ai_snapshot(cx))),
+            )
+            .child(
+                dark_btn(
+                    "top-drawer-btn",
+                    drawer_label,
+                    if self.show_drawer {
+                        BtnStyle::Primary
+                    } else {
+                        BtnStyle::Normal
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_drawer = !this.show_drawer;
+                    if this.show_drawer && this.right_tab == RightTab::Logs {
+                        this.log_scroll_handle.scroll_to_bottom();
+                    }
+                    this.sync_wizard_probe(cx);
+                    cx.notify();
+                })),
+            );
+
+        // 三区极简顶栏（项目 | 采集·录制·回放 | 模拟输出·寄存器流水）
         let top_bar = div()
             .flex()
             .flex_row()
@@ -2613,255 +3627,45 @@ impl Render for PulseScopeApp {
             .gap_3()
             .px_4()
             .py_2()
-            .bg(rgb(0x0f172a))
+            .bg(rgb(0x181a1e))
             .border_b_1()
-            .border_color(rgb(0x1e293b))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2p5()
-                    .child(div().text_sm().font_bold().child("PulseScope"))
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(badge_bg)
-                            .border_1()
-                            .border_color(badge_border)
-                            .text_xs()
-                            .text_color(badge_fg)
-                            .child(badge_text),
-                    )
-                    .child(view_tabs),
-            )
-            .child({
-                let mut right_tools = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        dark_btn(
-                            "top-wizard-btn",
-                            "配置引导",
-                            if self.show_wizard_modal { BtnStyle::Primary } else { BtnStyle::Normal },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.show_wizard_modal {
-                                this.close_wizard(cx);
-                            } else {
-                                this.open_wizard(cx);
-                            }
-                        })),
-                    );
-                if !is_playback {
-                    right_tools = right_tools.child(
-                        dark_btn(
-                            "top-conn-cfg",
-                            "连接配置",
-                            if self.show_conn_modal { BtnStyle::Primary } else { BtnStyle::Normal },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_conn_modal = !this.show_conn_modal;
-                            if this.show_conn_modal && this.show_wizard_modal {
-                                this.close_wizard(cx);
-                            }
-                            cx.notify();
-                        })),
-                    );
-                }
-                right_tools = right_tools
-                    .child(
-                        dark_btn(
-                            "top-drawer-btn",
-                            if self.table.is_empty() {
-                                "诊断抽屉 (点表/寄存器)".into()
-                            } else {
-                                format!(
-                                    "诊断抽屉 ({}点 · {}流水)",
-                                    self.table.effective_rows.len(),
-                                    self.history.logs.len()
-                                )
-                            },
-                            if self.show_drawer {
-                                BtnStyle::Primary
-                            } else {
-                                BtnStyle::Normal
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_drawer = !this.show_drawer;
-                            if this.show_drawer && this.right_tab == RightTab::Logs {
-                                this.log_scroll_handle.scroll_to_bottom();
-                            }
-                            this.sync_wizard_probe(cx);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        icon_btn(
-                            "top-ai-snap",
-                            ICON_AI_SNAPSHOT_SVG,
-                            "导出 AI 诊断快照 (JSON)",
-                            BtnStyle::Ghost,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.export_ai_snapshot(cx))),
-                    );
-                if is_active && !is_playback {
-                    let rec_label = if self.rec_active {
-                        if self.rec_range_label.is_empty() {
-                            format!("■ {} · {}帧", format_rel_ms(self.rec_duration_ms), self.rec_frames)
-                        } else {
-                            format!(
-                                "■ {} · {}",
-                                format_rel_ms(self.rec_duration_ms),
-                                self.rec_range_label
-                            )
-                        }
-                    } else {
-                        "● 录制".to_string()
-                    };
-                    right_tools = right_tools.child(
-                        dark_btn(
-                            "top-rec-toggle",
-                            rec_label,
-                            if self.rec_active { BtnStyle::Danger } else { BtnStyle::Normal },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx))),
-                    );
-                }
-                if is_playback {
-                    let sim_on = self.sim_server.is_some();
-                    let sim_clients = self
-                        .sim_server
-                        .as_ref()
-                        .map(|s| s.client_count())
-                        .unwrap_or(0);
-                    let editing_sim = self.editing_field == Some(EditField::SimBindAddr);
-                    let addr_display = if editing_sim {
-                        format!("{}|", self.sim_bind_input)
-                    } else {
-                        self.sim_bind_input.clone()
-                    };
-                    let mut addr_box = div()
-                        .id("top-sim-addr")
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(0x0b1221))
-                        .border_1()
-                        .border_color(if editing_sim {
-                            rgb(0x38bdf8)
-                        } else if sim_on {
-                            rgb(0x065f46)
-                        } else {
-                            rgb(0x334155)
-                        })
-                        .text_xs()
-                        .text_color(if sim_on {
-                            rgb(0x6ee7b7)
-                        } else {
-                            rgb(0xcbd5e1)
-                        })
-                        .child(addr_display);
-                    if !sim_on {
-                        addr_box = addr_box.cursor_pointer().on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.editing_field = Some(EditField::SimBindAddr);
-                                window.focus(&this.focus_handle, cx);
-                                cx.notify();
-                            },
-                        ));
-                    }
-                    right_tools = right_tools.child(addr_box).child(
-                        dark_btn(
-                            "top-sim-toggle",
-                            if sim_on {
-                                format!("● 模拟源:开 ({}连)", sim_clients)
-                            } else {
-                                "模拟源:关".to_string()
-                            },
-                            if sim_on {
-                                BtnStyle::Success
-                            } else {
-                                BtnStyle::Normal
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sim_server(cx))),
-                    );
-                }
-                right_tools = right_tools.child(
-                    dark_btn(
-                        "top-playback-btn",
-                        if is_playback { "打开其他回放" } else { "回放" },
-                        if is_playback { BtnStyle::Primary } else { BtnStyle::Normal },
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.open_playback_dialog(cx))),
-                );
-                if !is_playback {
-                    right_tools = right_tools
-                        .child(
-                            dark_btn(
-                                "top-pause",
-                                if self.paused { "继续" } else { "暂停" },
-                                if self.paused { BtnStyle::Primary } else { BtnStyle::Normal },
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
-                        )
-                        .child(
-                            dark_btn(
-                                "top-conn-toggle",
-                                if is_active { "断开" } else { "连接" },
-                                if is_active { BtnStyle::Danger } else { BtnStyle::Success },
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if is_active {
-                                    this.disconnect_now(cx);
-                                } else {
-                                    this.connect_now(cx);
-                                }
-                            })),
-                        );
-                }
-                right_tools
-            });
+            .border_color(rgb(0x282b32))
+            .child(left_zone)
+            .child(center_zone)
+            .child(right_zone);
 
-        // 全宽主区：上区「100% 工艺示意图 + 时序统计」，下区「100% 高示波器波形（可单轨折叠）」
-        let workspace = div()
+        // 全宽主区：上区按实际工况内容动态高度（不跳动），下区无固定限高、自动填满剩余高度
+        let mut workspace = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
             .gap_2p5()
             .p_2p5()
-            .overflow_hidden()
-            .child(schematic::render_schematic(
+            .overflow_hidden();
+        if !self.wave_expanded {
+            workspace = workspace.child(schematic::render_schematic(
                 active_frame.as_ref(),
                 render_table,
                 &self.history,
                 &self.status_line,
                 is_active || is_playback,
                 cx,
-            ))
-            .child(waveform::render_waveform(
-                &self.history,
-                render_table,
-                active_frame.as_ref(),
-                self.wave_period_secs,
-                self.editing_field == Some(EditField::WaveWindow),
-                &self.wave_window_input,
-                self.wave_expanded,
-                &self.folded_tracks,
-                self.hover_sample,
-                self.wave_plot_x_w.clone(),
-                cx,
             ));
+        }
+        workspace = workspace.child(waveform::render_waveform(
+            &self.history,
+            render_table,
+            active_frame.as_ref(),
+            self.wave_period_secs,
+            self.editing_field == Some(EditField::WaveWindow),
+            &self.wave_window_input,
+            self.wave_expanded,
+            &self.folded_tracks,
+            self.hover_sample,
+            self.wave_plot_x_w.clone(),
+            cx,
+        ));
 
         let root_seek_rect = self.seek_bar_x_w.clone();
         let mut root = div()
@@ -2917,8 +3721,8 @@ impl Render for PulseScopeApp {
             .flex_col()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(0x0b0f17))
-            .text_color(rgb(0xe2e8f0))
+            .bg(rgb(0x111214))
+            .text_color(rgb(0xe6e8ec))
             .child(top_bar);
 
         if is_playback {
@@ -2951,6 +3755,32 @@ impl Render for PulseScopeApp {
                         cx,
                     )),
             );
+        }
+
+        if self.show_project_popover || self.show_playback_popover || self.show_sim_popover {
+            root = root.child(
+                div()
+                    .id("popover-dismiss-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x00000001))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.close_all_popovers();
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+        if self.show_project_popover {
+            root = root.child(self.render_project_popover(cx));
+        }
+        if self.show_playback_popover {
+            root = root.child(self.render_playback_popover(cx));
+        }
+        if self.show_sim_popover {
+            root = root.child(self.render_sim_popover(cx));
         }
 
         if self.show_conn_modal {

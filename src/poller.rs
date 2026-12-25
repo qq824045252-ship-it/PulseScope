@@ -221,7 +221,10 @@ pub fn spawn_poller(
                                     match RecWriter::create(&path, &header) {
                                         Ok(writer) => {
                                             rec_force_keyframe = true;
-                                            let init_range = if !regs.is_empty() {
+                                            let init_range = if !table.is_empty() {
+                                                let addrs = table.all_addresses();
+                                                format!("除尘器配置 ({}词)", addrs.len())
+                                            } else if !regs.is_empty() {
                                                 format_reg_range_label(&regs)
                                             } else if let Some((s, c)) = raw_scan {
                                                 format!("{}..={} ({}词)", s, s + c.saturating_sub(1), c)
@@ -334,6 +337,7 @@ pub fn spawn_poller(
                                                 record_polled_regs(
                                                     &mut rec_state,
                                                     &mut rec_force_keyframe,
+                                                    &table,
                                                     &regs,
                                                     &ev_tx,
                                                 );
@@ -413,6 +417,7 @@ pub fn spawn_poller(
                                                 record_polled_regs(
                                                     &mut rec_state,
                                                     &mut rec_force_keyframe,
+                                                    &table,
                                                     &regs,
                                                     &ev_tx,
                                                 );
@@ -447,23 +452,42 @@ pub fn spawn_poller(
 fn record_polled_regs(
     rec_state: &mut Option<(RecWriter, Instant, PathBuf)>,
     rec_force_keyframe: &mut bool,
+    table: &BmsPointTable,
     regs: &RegisterMap,
     ev_tx: &mpsc::UnboundedSender<PollerEvent>,
 ) {
     let Some((writer, rec_start, path)) = rec_state.as_mut() else {
         return;
     };
+    // 已应用除尘器点表时，严格只录制点表配置的寄存器，不再把原始寄存器抽屉默认的 40001..=40031 混入录制文件
+    let filtered: RegisterMap;
+    let rec_regs: &RegisterMap = if !table.is_empty() {
+        let allowed = table.all_addresses();
+        filtered = regs
+            .iter()
+            .filter(|(addr, _)| allowed.contains(addr))
+            .map(|(&a, &v)| (a, v))
+            .collect();
+        &filtered
+    } else {
+        regs
+    };
     let t_ms = rec_start.elapsed().as_millis() as u64;
-    match writer.write_frame(t_ms, regs, *rec_force_keyframe) {
+    match writer.write_frame(t_ms, rec_regs, *rec_force_keyframe) {
         Ok(()) => {
             *rec_force_keyframe = false;
             let st = writer.stats();
             if st.frames == 1 || st.frames % 5 == 0 {
+                let label = if !table.is_empty() {
+                    format!("除尘器配置 ({}词)", rec_regs.len())
+                } else {
+                    format_reg_range_label(rec_regs)
+                };
                 let _ = ev_tx.send(PollerEvent::RecStatus {
                     active: true,
                     frames: st.frames,
                     duration_ms: st.duration_ms,
-                    range_label: format_reg_range_label(regs),
+                    range_label: label,
                     path: Some(path.clone()),
                 });
             }
@@ -926,6 +950,8 @@ mod tests {
             source: format!("TCP 127.0.0.1:{} [ID=1] 60ms", port),
             poll_ms: 60,
             mismatch_timeout_ms: 3000,
+            baghouse_name: String::new(),
+            event_name: String::new(),
             table: None,
         };
 
@@ -962,6 +988,68 @@ mod tests {
         let r0 = session.regs_at(0);
         assert_eq!(r0.get(&40001), Some(&321));
         assert_eq!(r0.get(&40031), Some(&654));
+        let _ = std::fs::remove_file(&rec_path);
+    }
+
+    #[test]
+    fn test_recording_with_point_table_excludes_default_raw_scan() {
+        let mut regs = vec![0u16; 40];
+        regs[0] = 111; // 40001 (raw_scan only, NOT in table)
+        regs[19] = 222; // 40020 (in table)
+        let (port, stop) = spawn_mock_modbus_slave(regs);
+
+        let rows = vec![vec!["1#箱提升阀得电".into(), "Bool".into(), "40020:0".into(), "".into()]];
+        let table = crate::excel::parse_bms_matrix(&rows, "test.xlsx".into()).unwrap();
+        let (cmd_tx, mut ev_rx) = spawn_poller(table.clone());
+        // 即使同时开启原始寄存器抽屉扫描 40001..=40031，录制也不应混入 40001
+        let _ = cmd_tx.send(PollerCmd::SetRawScan(Some((RAW_SCAN_START, RAW_SCAN_DEFAULT_COUNT))));
+
+        let rec_path = std::env::temp_dir().join(format!(
+            "pulsescope_poller_rec_tbl_{}.psrec",
+            std::process::id()
+        ));
+        let header = crate::recorder::RecHeader {
+            v: crate::recorder::REC_VERSION,
+            started_at: chrono::Local::now().to_rfc3339(),
+            source: format!("TCP 127.0.0.1:{} [ID=1] 60ms", port),
+            poll_ms: 60,
+            mismatch_timeout_ms: 3000,
+            baghouse_name: "测试除尘器".into(),
+            event_name: String::new(),
+            table: Some(table),
+        };
+        let _ = cmd_tx.send(PollerCmd::Connect(SourceConfig::ModbusTcp {
+            host: "127.0.0.1".into(),
+            port,
+            slave_id: 1,
+            poll_ms: 60,
+            timeout_ms: 800,
+        }));
+        let _ = cmd_tx.send(PollerCmd::StartRecording {
+            path: rec_path.clone(),
+            header,
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut recorded = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(PollerEvent::RecStatus { active: true, frames, .. }) = ev_rx.try_recv() {
+                if frames >= 1 {
+                    recorded = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = cmd_tx.send(PollerCmd::StopRecording);
+        let _ = cmd_tx.send(PollerCmd::Disconnect);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(recorded);
+
+        let session = crate::recorder::RecSession::load(&rec_path).unwrap();
+        let r0 = session.regs_at(0);
+        assert_eq!(r0.get(&40020), Some(&222));
+        assert_eq!(r0.get(&40001), None, "已配点表时录制不应混入抽屉默认 40001");
         let _ = std::fs::remove_file(&rec_path);
     }
 }

@@ -23,6 +23,10 @@ pub struct RecHeader {
     #[serde(default = "default_mismatch_timeout_ms")]
     pub mismatch_timeout_ms: u64,
     #[serde(default)]
+    pub baghouse_name: String,
+    #[serde(default)]
+    pub event_name: String,
+    #[serde(default)]
     pub table: Option<BmsPointTable>,
 }
 
@@ -405,13 +409,247 @@ pub fn format_reg_range_label(regs: &RegisterMap) -> String {
     }
 }
 
-/// 生成默认录制文件路径：优先 `$XDG_DOCUMENTS_DIR/PulseScope/recordings/`，
-/// 回退 `$HOME/Documents/PulseScope/recordings/`，文件名 `ps_YYYYMMDD_HHMMSS.psrec`。
-pub fn default_recording_path() -> PathBuf {
-    let docs_dir = resolve_documents_dir();
-    let dir = docs_dir.join("PulseScope").join("recordings");
+/// 清洗除尘器项目目录名：保留中文、字母、数字与常见分隔符，移除路径非法字符。
+pub fn sanitize_project_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        "未命名除尘器".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 项目根目录：`~/Documents/PulseScope/`（兼容 Linux XDG 与 Windows USERPROFILE）
+pub fn pulsescope_projects_root() -> PathBuf {
+    resolve_documents_dir().join("PulseScope")
+}
+
+/// 指定除尘器项目目录：`~/Documents/PulseScope/<除尘器名称>/`
+pub fn project_dir_for(baghouse_name: &str) -> PathBuf {
+    pulsescope_projects_root().join(sanitize_project_name(baghouse_name))
+}
+
+/// 生成指定除尘器项目下的默认录制文件路径：`<项目目录>/recordings/ps_YYYYMMDD_HHMMSS.psrec`
+pub fn default_recording_path_for(baghouse_name: &str) -> PathBuf {
+    let dir = project_dir_for(baghouse_name).join("recordings");
     let fname = format!("ps_{}.psrec", Local::now().format("%Y%m%d_%H%M%S"));
     dir.join(fname)
+}
+
+/// 单个录制事件摘要（通过快速读取 `.psrec` 首尾行生成，供「回放」下拉面板零延迟展示）
+#[derive(Debug, Clone)]
+pub struct EventSummary {
+    pub path: PathBuf,
+    pub title: String,
+    pub started_at: String,
+    pub duration_ms: u64,
+    pub frames: usize,
+    pub source: String,
+}
+
+/// 单个除尘器项目摘要
+#[derive(Debug, Clone)]
+pub struct ProjectEntry {
+    pub name: String,
+    pub dir: PathBuf,
+    pub has_table: bool,
+    pub events: Vec<EventSummary>,
+}
+
+/// 扫描默认项目根目录下的全部除尘器项目与录制事件
+pub fn scan_projects() -> Vec<ProjectEntry> {
+    scan_projects_in(&pulsescope_projects_root())
+}
+
+/// 扫描指定根目录下的除尘器项目与录制事件（按录制时间倒序）
+pub fn scan_projects_in(root: &Path) -> Vec<ProjectEntry> {
+    let mut projects: Vec<ProjectEntry> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return projects;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let dir_name = entry.file_name().to_string_lossy().to_string();
+        if dir_name.starts_with('.') {
+            continue;
+        }
+        // 兼容旧版直接落在 PulseScope/recordings/ 下的散录文件
+        if dir_name == "recordings" {
+            let legacy_events = scan_recording_dir(&path);
+            if !legacy_events.is_empty() {
+                projects.push(ProjectEntry {
+                    name: "历史散录".to_string(),
+                    dir: path,
+                    has_table: false,
+                    events: legacy_events,
+                });
+            }
+            continue;
+        }
+        let rec_dir = path.join("recordings");
+        let events = scan_recording_dir(&rec_dir);
+        let has_table = std::fs::read_dir(&path)
+            .ok()
+            .map(|it| {
+                it.flatten().any(|f| {
+                    f.path()
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("xlsx") || e.eq_ignore_ascii_case("json"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        projects.push(ProjectEntry {
+            name: dir_name,
+            dir: path,
+            has_table,
+            events,
+        });
+    }
+    // 有最新事件的项目靠前，再按名称排序
+    projects.sort_by(|a, b| {
+        let a_ts = a.events.first().map(|e| e.started_at.as_str()).unwrap_or("");
+        let b_ts = b.events.first().map(|e| e.started_at.as_str()).unwrap_or("");
+        b_ts.cmp(a_ts).then_with(|| a.name.cmp(&b.name))
+    });
+    projects
+}
+
+fn scan_recording_dir(dir: &Path) -> Vec<EventSummary> {
+    let mut events = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return events;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_psrec = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("psrec"))
+            .unwrap_or(false);
+        if !is_psrec {
+            continue;
+        }
+        if let Some(ev) = summarize_psrec_file(&p) {
+            events.push(ev);
+        }
+    }
+    events.sort_by(|a, b| b.started_at.cmp(&a.started_at).then_with(|| b.path.cmp(&a.path)));
+    events
+}
+
+fn summarize_psrec_file(path: &Path) -> Option<EventSummary> {
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    let mut lines_iter = reader.lines();
+    let first_line = lines_iter.next()?.ok()?;
+    let header: RecHeader = serde_json::from_str(&first_line).ok()?;
+    if header.v != REC_VERSION {
+        return None;
+    }
+    let mut frames = 0usize;
+    let mut last_non_empty: Option<String> = None;
+    for line in lines_iter.flatten() {
+        if !line.trim().is_empty() {
+            frames += 1;
+            last_non_empty = Some(line);
+        }
+    }
+    let duration_ms = last_non_empty
+        .as_deref()
+        .and_then(|l| serde_json::from_str::<RecFrameLine>(l).ok())
+        .map(|f| f.t)
+        .unwrap_or(0);
+    let started_short = DateTime::parse_from_rfc3339(&header.started_at)
+        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|_| header.started_at.clone());
+    let title = if !header.event_name.trim().is_empty() {
+        header.event_name.trim().to_string()
+    } else {
+        format!("{} 录制", started_short)
+    };
+    Some(EventSummary {
+        path: path.to_path_buf(),
+        title,
+        started_at: started_short,
+        duration_ms,
+        frames,
+        source: header.source,
+    })
+}
+
+/// 一键以除尘器名称建立项目目录并导出：点位表 `.xlsx`、向导配置 `.json`、AI 快照 `.json` 与已有 `.psrec` 录制文件。
+pub fn export_project_bundle(
+    baghouse_name: &str,
+    table: &BmsPointTable,
+    wizard_json: &str,
+    ai_snapshot_json: &str,
+    target_parent: &Path,
+) -> Result<PathBuf> {
+    let safe = sanitize_project_name(baghouse_name);
+    let out_dir = target_parent.join(&safe);
+    let rec_out = out_dir.join("recordings");
+    let snap_out = out_dir.join("snapshots");
+    std::fs::create_dir_all(&rec_out)
+        .with_context(|| format!("无法创建项目录制目录: {}", rec_out.display()))?;
+    std::fs::create_dir_all(&snap_out)
+        .with_context(|| format!("无法创建项目快照目录: {}", snap_out.display()))?;
+
+    if !table.is_empty() {
+        let xlsx_path = out_dir.join(format!("{}_点位表.xlsx", safe));
+        crate::excel::export_bms_template_xlsx(table, &xlsx_path)?;
+    }
+
+    let cfg_path = out_dir.join(format!("{}_配置.json", safe));
+    std::fs::write(&cfg_path, wizard_json)
+        .with_context(|| format!("写入向导配置失败: {}", cfg_path.display()))?;
+
+    let snap_name = format!(
+        "ai_snapshot_{}.json",
+        Local::now().format("%Y%m%d_%H%M%S")
+    );
+    let snap_path = snap_out.join(snap_name);
+    std::fs::write(&snap_path, ai_snapshot_json)
+        .with_context(|| format!("写入 AI 诊断快照失败: {}", snap_path.display()))?;
+
+    // 若导出目标不是当前默认项目目录，则把默认项目下已有录制一并复制过来
+    let default_rec_dir = project_dir_for(baghouse_name).join("recordings");
+    if default_rec_dir != rec_out && default_rec_dir.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(&default_rec_dir) {
+            for entry in rd.flatten() {
+                let src = entry.path();
+                if src.is_file()
+                    && src
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("psrec"))
+                        .unwrap_or(false)
+                {
+                    if let Some(fname) = src.file_name() {
+                        let _ = std::fs::copy(&src, rec_out.join(fname));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out_dir)
 }
 
 fn resolve_documents_dir() -> PathBuf {
@@ -440,6 +678,12 @@ fn resolve_documents_dir() -> PathBuf {
         }
         return home_path.join("Documents");
     }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let trimmed = profile.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("Documents");
+        }
+    }
     PathBuf::from(".")
 }
 
@@ -463,6 +707,8 @@ mod tests {
             source: "TCP 127.0.0.1:5020 [ID=1] 200ms".into(),
             poll_ms: 200,
             mismatch_timeout_ms: 3000,
+            baghouse_name: "3号高炉出铁场除尘器".into(),
+            event_name: String::new(),
             table,
         }
     }
@@ -678,5 +924,51 @@ mod tests {
         assert_eq!(playback_step_wait_ms(300_000, 200, 2.0), 500);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_sanitize_project_name_and_scan_projects_in() {
+        assert_eq!(sanitize_project_name(" 3#高炉/除尘器:A "), "3#高炉_除尘器_A");
+        assert_eq!(sanitize_project_name("   "), "未命名除尘器");
+
+        let root = std::env::temp_dir().join(format!("pulsescope_proj_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let p_dir = root.join("3号高炉除尘器").join("recordings");
+        std::fs::create_dir_all(&p_dir).unwrap();
+        let f1 = p_dir.join("ps_20261224_100000.psrec");
+        let f2 = p_dir.join("ps_20261224_160000.psrec");
+        let mut h1 = sample_header(None);
+        h1.started_at = "2026-12-24T10:00:00+08:00".into();
+        let mut h2 = sample_header(None);
+        h2.started_at = "2026-12-24T16:00:00+08:00".into();
+        h2.event_name = "3#箱卡滞复现".into();
+
+        let mut w1 = RecWriter::create(&f1, &h1).unwrap();
+        let mut r = RegisterMap::new();
+        r.insert(40020, 1);
+        w1.write_frame(1200, &r, true).unwrap();
+        let mut w2 = RecWriter::create(&f2, &h2).unwrap();
+        w2.write_frame(3400, &r, true).unwrap();
+
+        let list = scan_projects_in(&root);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "3号高炉除尘器");
+        assert_eq!(list[0].events.len(), 2);
+        assert_eq!(list[0].events[0].title, "3#箱卡滞复现");
+        assert_eq!(list[0].events[0].duration_ms, 3400);
+        assert_eq!(list[0].events[1].duration_ms, 1200);
+
+        let export_parent = root.join("exports");
+        let exported = export_project_bundle(
+            "3号高炉除尘器",
+            &BmsPointTable::default(),
+            r#"{"version":1}"#,
+            r#"{"ok":true}"#,
+            &export_parent,
+        )
+        .unwrap();
+        assert!(exported.join("3号高炉除尘器_配置.json").exists());
+        assert!(exported.join("snapshots").is_dir());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
