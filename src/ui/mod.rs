@@ -1690,9 +1690,20 @@ impl PulseScopeApp {
         cx.notify();
     }
 
+    /// 暂停只冻结波形视口（把视口钉在点击「暂停」那一刻），后台 PLC 轮询、时序统计与
+    /// `.psrec` 录制全程连续运行；点「继续」直接回到实时跟随且波形无断档。
     pub fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         self.paused = !self.paused;
-        let _ = self.cmd_tx.send(PollerCmd::SetPaused(self.paused));
+        if self.paused {
+            // 置一个极小正偏移，让后续每帧按 dt 递增 wave_pan_ms，从而把视口右缘钉住
+            if self.wave_pan_ms == 0 {
+                self.wave_pan_ms = 1;
+            }
+        } else {
+            self.wave_pan_ms = 0;
+            self.wave_dragging = false;
+        }
+        self.hover_sample = None;
         cx.notify();
     }
 
@@ -1776,7 +1787,11 @@ impl PulseScopeApp {
         let first = self.history.frames.front().map(|f| f.sample_ms).unwrap_or(last.sample_ms);
         let span = last.sample_ms.saturating_sub(first);
         let period_ms = self.wave_period_secs.max(1).saturating_mul(1000);
-        span.saturating_sub(period_ms)
+        if self.paused {
+            span
+        } else {
+            span.saturating_sub(period_ms)
+        }
     }
 
     pub fn begin_wave_window_edit(&mut self, cx: &mut Context<Self>) {
@@ -2200,11 +2215,6 @@ impl PulseScopeApp {
             self.status_line = "请先连接 PLC 设备后再开始录制".into();
             cx.notify();
             return;
-        }
-        // 若当前处于实时暂停态，启动录制时自动恢复采样，避免录出 0 帧
-        if self.paused {
-            self.paused = false;
-            let _ = self.cmd_tx.send(PollerCmd::SetPaused(false));
         }
         let baghouse_name = self.current_baghouse_name();
         let path = default_recording_path_for(&baghouse_name);

@@ -812,55 +812,22 @@ fn build_bus_label_overlay(
                 }),
                 "关#",
             ),
-            TrackKind::GroupCoilOff(gi) => {
-                let dropped = collect_bus_segments(frames, |f| {
-                    f.groups.get(gi).map(|g| g.coil_off_dropped_ch).unwrap_or(0)
-                });
-                if !dropped.is_empty() {
-                    (dropped, "失#")
-                } else {
-                    (
-                        collect_off_segments(frames, |f| {
-                            f.groups
-                                .get(gi)
-                                .map(|g| (g.coil_off_all_high, g.coil_on_ch, g.coil_off_dropped_ch))
-                                .unwrap_or((false, 0, 0))
-                        }),
-                        "失#",
-                    )
-                }
-            }
-            TrackKind::GlobalCoilOff => {
-                let dropped = collect_bus_segments(frames, |f| {
-                    eval_global_pair(&table.poppet_coil_on, &table.poppet_coil_off, f).2
-                });
-                if !dropped.is_empty() {
-                    (dropped, "失#")
-                } else {
-                    (
-                        collect_off_segments(frames, |f| {
-                            let (on_ch, all_off, drop_ch, _) =
-                                eval_global_pair(&table.poppet_coil_on, &table.poppet_coil_off, f);
-                            (all_off, on_ch, drop_ch)
-                        }),
-                        "失#",
-                    )
-                }
-            }
-            TrackKind::GroupLimitOpen(gi) => (
-                collect_bus_segments(frames, |f| {
+            TrackKind::GroupCoilOff(gi) => (
+                collect_off_segments(frames, |f| {
                     f.groups
                         .get(gi)
-                        .map(|g| g.limit_open_dropped_ch)
-                        .unwrap_or(0)
+                        .map(|g| (g.coil_off_all_high, g.coil_on_ch, g.coil_off_dropped_ch))
+                        .unwrap_or((false, 0, 0))
                 }),
-                "离开#",
+                "失#",
             ),
-            TrackKind::GlobalLimitOpen => (
-                collect_bus_segments(frames, |f| {
-                    eval_global_pair(&table.poppet_limit_close, &table.poppet_limit_open, f).2
+            TrackKind::GlobalCoilOff => (
+                collect_off_segments(frames, |f| {
+                    let (on_ch, all_off, drop_ch, _) =
+                        eval_global_pair(&table.poppet_coil_on, &table.poppet_coil_off, f);
+                    (all_off, on_ch, drop_ch)
                 }),
-                "离开#",
+                "失#",
             ),
             _ => (Vec::new(), ""),
         };
@@ -927,7 +894,8 @@ pub fn render_waveform(
     let oldest_sample_ms = history.frames.front().map(|f| f.sample_ms);
     let eff_pan_ms = match (oldest_sample_ms, latest_sample_ms) {
         (Some(first), Some(last)) => {
-            let max_pan = last.saturating_sub(first).saturating_sub(period_ms);
+            let span = last.saturating_sub(first);
+            let max_pan = if paused { span } else { span.saturating_sub(period_ms) };
             pan_ms.min(max_pan)
         }
         _ => 0,
@@ -1099,6 +1067,7 @@ pub fn render_waveform(
         controls = controls.child(
             dark_btn("wave-back-live", "回实时", BtnStyle::Primary).on_click(cx.listener(
                 |this, _, _, cx| {
+                    this.paused = false;
                     this.wave_pan_ms = 0;
                     this.wave_dragging = false;
                     this.hover_sample = None;
@@ -1796,18 +1765,12 @@ fn paint_tracks(
                 paint_digital_track(
                     window, plot_x, cur_y, plot_w, track_h, &axis, frames,
                     |f| {
-                        let (_, all_off, drop_ch, conf) =
+                        let (_, all_off, _, conf) =
                             eval_global_pair(&table.poppet_coil_on, &table.poppet_coil_off, f);
                         if conf {
                             Some((rgb(0x881337), rgb(0xf43f5e)))
-                        } else if drop_ch > 0 {
-                            if drop_ch % 2 == 0 {
-                                Some((rgb(0x3b2c14), rgb(0xeab308)))
-                            } else {
-                                Some((rgb(0x4d3918), rgb(0xf59e0b)))
-                            }
                         } else if all_off {
-                            Some((rgb(0x22252b), rgb(0x79c0b8)))
+                            Some((rgb(0x262118), rgb(0xd99b38)))
                         } else {
                             None
                         }
@@ -1837,19 +1800,13 @@ fn paint_tracks(
                 paint_digital_track(
                     window, plot_x, cur_y, plot_w, track_h, &axis, frames,
                     |f| {
-                        let (_, all_open, drop_ch, conf) = eval_global_pair(
+                        let (_, all_open, _, conf) = eval_global_pair(
                             &table.poppet_limit_close,
                             &table.poppet_limit_open,
                             f,
                         );
                         if conf {
                             Some((rgb(0x881337), rgb(0xf43f5e)))
-                        } else if drop_ch > 0 {
-                            if drop_ch % 2 == 0 {
-                                Some((rgb(0x0c3d32), rgb(0x34d399)))
-                            } else {
-                                Some((rgb(0x114b3d), rgb(0x2dd4bf)))
-                            }
                         } else if all_open {
                             Some((rgb(0x064e3b), rgb(0x10b981)))
                         } else {
@@ -1885,14 +1842,8 @@ fn paint_tracks(
                         f.groups.get(gi).and_then(|g| {
                             if g.coil_conflict {
                                 Some((rgb(0x881337), rgb(0xf43f5e)))
-                            } else if g.coil_off_dropped_ch > 0 {
-                                if g.coil_off_dropped_ch % 2 == 0 {
-                                    Some((rgb(0x3b2c14), rgb(0xeab308)))
-                                } else {
-                                    Some((rgb(0x4d3918), rgb(0xf59e0b)))
-                                }
                             } else if g.coil_off_all_high {
-                                Some((rgb(0x22252b), rgb(0x79c0b8)))
+                                Some((rgb(0x262118), rgb(0xd99b38)))
                             } else {
                                 None
                             }
@@ -1927,12 +1878,6 @@ fn paint_tracks(
                         f.groups.get(gi).and_then(|g| {
                             if g.limit_conflict {
                                 Some((rgb(0x881337), rgb(0xf43f5e)))
-                            } else if g.limit_open_dropped_ch > 0 {
-                                if g.limit_open_dropped_ch % 2 == 0 {
-                                    Some((rgb(0x0c3d32), rgb(0x34d399)))
-                                } else {
-                                    Some((rgb(0x114b3d), rgb(0x2dd4bf)))
-                                }
                             } else if g.limit_open_all_high {
                                 Some((rgb(0x064e3b), rgb(0x10b981)))
                             } else {
