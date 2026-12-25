@@ -144,18 +144,43 @@ fn render_timing_strip(
     timing: &TimingStats,
     is_preview: bool,
     has_offline: bool,
+    total_chambers_fallback: usize,
     now_ms: u64,
 ) -> impl IntoElement {
+    let total_ch = if timing.total_chambers > 0 {
+        timing.total_chambers
+    } else {
+        total_chambers_fallback
+    };
+
+    let (v_width, s_width) = if is_preview {
+        ("--".to_string(), "单阀得电喷吹持续宽度".to_string())
+    } else {
+        (
+            fmt_duration_ms(timing.last_pulse_width_ms),
+            format!("均值 {}", fmt_duration_ms(timing.avg_pulse_width_ms())),
+        )
+    };
+
     let (v_pulse, s_pulse) = if is_preview {
-        ("--".to_string(), "连接后自动统计脉宽与间隔".to_string())
+        ("--".to_string(), "相邻两阀喷吹上升沿间隔".to_string())
     } else {
         (
             fmt_duration_ms(timing.pulse_interval_ms),
+            format!("均值 {}", fmt_duration_ms(timing.avg_pulse_interval_ms())),
+        )
+    };
+
+    let (v_offline_delay, s_offline_delay) = if is_preview {
+        ("-- / --".to_string(), "关阀→首喷 / 末喷→抬升沉降".to_string())
+    } else {
+        (
             format!(
-                "均值 {} · 脉宽 {}",
-                fmt_duration_ms(timing.avg_pulse_interval_ms()),
-                fmt_duration_ms(timing.last_pulse_width_ms)
+                "{} / {}",
+                fmt_duration_ms(timing.pre_pulse_delay_ms),
+                fmt_duration_ms(timing.post_pulse_settle_ms)
             ),
+            "关阀首喷延时 / 末喷沉降时间".to_string(),
         )
     };
 
@@ -183,7 +208,15 @@ fn render_timing_strip(
     };
 
     let (lift_badge, v_lift, s_lift) = if is_preview {
-        ("待机".to_string(), "--".to_string(), "相邻两箱提升阀抬升时间差".to_string())
+        (
+            "待机".to_string(),
+            "--".to_string(),
+            if has_offline {
+                "相邻两箱提升阀抬升时间差".to_string()
+            } else {
+                "相邻两箱清灰切换时间差".to_string()
+            },
+        )
     } else {
         let badge = if timing.poppet_lift_pair.is_empty() {
             "待测".to_string()
@@ -193,18 +226,22 @@ fn render_timing_strip(
         (
             badge,
             fmt_duration_ms(timing.poppet_lift_interval_ms),
-            "相邻两箱提升阀复位抬升间隔".to_string(),
+            if has_offline {
+                "相邻两箱提升阀复位抬升间隔".to_string()
+            } else {
+                "相邻两箱在线清灰切换间隔".to_string()
+            },
         )
     };
 
     let (round_badge, v_round, s_round) = if is_preview {
         (
-            format!("0/{}箱", timing.total_chambers),
+            format!("0/{}箱", total_ch),
             "--".to_string(),
             "全部箱体轮询一遍完整周期".to_string(),
         )
     } else {
-        let badge = format!("{}/{}箱", timing.round_completed.len(), timing.total_chambers);
+        let badge = format!("{}/{}箱", timing.round_completed.len(), total_ch);
         let sub = if timing.completed_rounds > 0 {
             format!("实测完成 {} 轮", timing.completed_rounds)
         } else {
@@ -222,12 +259,12 @@ fn render_timing_strip(
             .flex()
             .flex_col()
             .flex_1()
-            .min_w(px(160.0))
+            .min_w(px(145.0))
             .p_2()
             .rounded_md()
             .bg(rgb(0x131519))
             .border_1()
-            .border_color(rgb(0x1e2d4a))
+            .border_color(rgb(0x282b32))
             .gap_1()
             .child(
                 div()
@@ -235,10 +272,11 @@ fn render_timing_strip(
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .child(div().text_xs().text_color(rgb(0x9ea4b0)).child(title))
+                    .gap_1p5()
+                    .child(div().text_xs().text_color(rgb(0x9ea4b0)).truncate().child(title))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px_1p5()
                             .py_0p5()
                             .rounded_sm()
@@ -255,7 +293,7 @@ fn render_timing_strip(
                     .text_color(val_color)
                     .child(val),
             )
-            .child(div().text_xs().text_color(rgb(0x6e7582)).child(sub))
+            .child(div().text_xs().text_color(rgb(0x6e7582)).truncate().child(sub))
     };
 
     let mut strip = div()
@@ -267,12 +305,29 @@ fn render_timing_strip(
         .gap_2()
         .pt_1()
         .child(stat_card(
-            "脉冲阀实际喷吹间隔",
+            "脉冲阀喷吹脉宽",
+            "实测".into(),
+            v_width,
+            s_width,
+            rgb(0x79c0b8),
+        ))
+        .child(stat_card(
+            "脉冲阀喷吹间隔",
             "实测".into(),
             v_pulse,
             s_pulse,
-            rgb(0x79c0b8),
-        ))
+            rgb(0x9ad4ce),
+        ));
+    if has_offline {
+        strip = strip.child(stat_card(
+            "关阀首喷 / 沉降",
+            "离线延时".into(),
+            v_offline_delay,
+            s_offline_delay,
+            rgb(0xf5d08a),
+        ));
+    }
+    strip
         .child(stat_card(
             if has_offline {
                 "单箱周期 (下压→抬升)"
@@ -282,24 +337,26 @@ fn render_timing_strip(
             ch_badge,
             v_ch,
             s_ch,
-            rgb(0xa78bfa),
-        ));
-    if has_offline {
-        strip = strip.child(stat_card(
-            "提升阀抬升间隔",
+            rgb(0xc4b5fd),
+        ))
+        .child(stat_card(
+            if has_offline {
+                "提升阀抬升间隔"
+            } else {
+                "箱间切换间隔"
+            },
             lift_badge,
             v_lift,
             s_lift,
             rgb(0x34d399),
-        ));
-    }
-    strip.child(stat_card(
-        "全箱体轮询周期",
-        round_badge,
-        v_round,
-        s_round,
-        rgb(0xfbbf24),
-    ))
+        ))
+        .child(stat_card(
+            "全箱体轮询周期",
+            round_badge,
+            v_round,
+            s_round,
+            rgb(0xfbbf24),
+        ))
 }
 
 /// 点表已加载后引导卡片顶部的图标（列表勾选）
@@ -1081,6 +1138,7 @@ pub fn render_schematic(
     // 时序统计固定为面板底栏，不随分组列表滚动
     if !frame.groups.is_empty() {
         let has_offline = frame.groups.iter().any(|g| g.is_offline);
+        let total_ch_fallback: usize = frame.groups.iter().map(|g| g.chambers.len()).sum();
         panel = panel.child(
             div()
                 .flex_shrink_0()
@@ -1091,6 +1149,7 @@ pub fn render_schematic(
                     timing,
                     frame.is_preview,
                     has_offline,
+                    total_ch_fallback,
                     frame.sample_ms,
                 )),
         );

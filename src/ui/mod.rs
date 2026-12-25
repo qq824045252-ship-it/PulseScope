@@ -272,6 +272,9 @@ pub struct PulseScopeApp {
     pub show_sim_popover: bool,
     pub scanned_projects: Vec<ProjectEntry>,
     pub selected_playback_project: Option<String>,
+    /// 动态记录顶栏「回放」与「模拟输出」按钮屏幕位置 (origin_x, width)，使下拉浮层严格贴齐按钮正下方
+    pub playback_btn_rect: Rc<Cell<(f32, f32)>>,
+    pub sim_btn_rect: Rc<Cell<(f32, f32)>>,
     // 通讯异常去重：连续失败仅首次写流水，后续只更新状态栏重试计数
     pub last_conn_log_state: Option<ConnState>,
     pub comm_retry_count: u32,
@@ -519,6 +522,8 @@ impl PulseScopeApp {
             show_sim_popover: false,
             scanned_projects: Vec::new(),
             selected_playback_project: None,
+            playback_btn_rect: Rc::new(Cell::new((0.0, 0.0))),
+            sim_btn_rect: Rc::new(Cell::new((0.0, 0.0))),
             last_conn_log_state: None,
             comm_retry_count: 0,
         };
@@ -1002,6 +1007,7 @@ impl PulseScopeApp {
                 self.sync_ai_bridge();
             }
         }
+        self.persist_current_project_metadata();
         self.sync_wizard_probe(cx);
         cx.notify();
     }
@@ -1128,6 +1134,7 @@ impl PulseScopeApp {
                 self.wizard_error = None;
                 self.probe_frame = None;
                 self.clear_wizard_probe();
+                self.persist_current_project_metadata();
                 let _ = self.cmd_tx.send(PollerCmd::SetTable(wire));
                 if let Some(cur) = self.playback.as_ref().map(|p| p.cursor) {
                     self.playback_seek_commit(cur, cx);
@@ -1273,6 +1280,7 @@ impl PulseScopeApp {
                         {
                             self.wizard_profile.baghouse_name = stem_name;
                         }
+                        self.persist_current_project_metadata();
                     }
                 }
                 Err(err) => {
@@ -1562,9 +1570,43 @@ impl PulseScopeApp {
         "未命名除尘器".to_string()
     }
 
+    /// 将当前已命名的除尘器配置/点表自动落盘到 ~/Documents/PulseScope/<除尘器名称>/，
+    /// 确保项目菜单与回放下拉列表立即可见当前除尘器项目。
+    pub fn persist_current_project_metadata(&self) {
+        let name = self.wizard_profile.baghouse_name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let dir = project_dir_for(name);
+        let rec_dir = dir.join("recordings");
+        if std::fs::create_dir_all(&rec_dir).is_err() {
+            return;
+        }
+        let safe = crate::recorder::sanitize_project_name(name);
+        let cfg_path = dir.join(format!("{}_配置.json", safe));
+        let _ = std::fs::write(&cfg_path, self.wizard_profile.to_json());
+        if !self.table.is_empty() {
+            let xlsx_path = dir.join(format!("{}_点位表.xlsx", safe));
+            let _ = export_bms_template_xlsx(&self.table, &xlsx_path);
+        }
+    }
+
     pub fn refresh_projects(&mut self) {
-        self.scanned_projects = scan_projects();
+        self.persist_current_project_metadata();
+        let mut projects = scan_projects();
         let cur = self.current_baghouse_name();
+        if cur != "未命名除尘器" && !projects.iter().any(|p| p.name == cur) {
+            projects.insert(
+                0,
+                ProjectEntry {
+                    name: cur.clone(),
+                    dir: project_dir_for(&cur),
+                    has_table: !self.table.is_empty(),
+                    events: Vec::new(),
+                },
+            );
+        }
+        self.scanned_projects = projects;
         let keep_valid = self.selected_playback_project.as_ref().is_some_and(|sel| {
             self.scanned_projects.iter().any(|p| p.name == *sel)
         });
@@ -2933,30 +2975,96 @@ impl PulseScopeApp {
     }
 
     fn render_playback_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        let cur_baghouse = self.current_baghouse_name();
         let selected_name = self
             .selected_playback_project
             .clone()
             .or_else(|| self.scanned_projects.first().map(|p| p.name.clone()));
 
-        let mut proj_pills = div().flex().flex_row().flex_wrap().items_center().gap_1();
-        for (idx, proj) in self.scanned_projects.iter().enumerate() {
-            let active = selected_name.as_deref() == Some(proj.name.as_str());
-            let name_clone = proj.name.clone();
-            proj_pills = proj_pills.child(
-                dark_btn(
-                    ("pb-proj-pill", idx),
-                    format!("{} ({})", proj.name, proj.events.len()),
-                    if active {
-                        BtnStyle::Primary
-                    } else {
-                        BtnStyle::Ghost
-                    },
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_playback_project = Some(name_clone.clone());
-                    cx.notify();
-                })),
+        let mut proj_list = div()
+            .id("pb-pop-proj-scroll")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(120.0))
+            .overflow_y_scroll();
+        if self.scanned_projects.is_empty() {
+            proj_list = proj_list.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(0x131519))
+                    .text_xs()
+                    .text_color(rgb(0x6e7582))
+                    .child("暂无已保存项目（完成配置引导或导入点表后自动建立项目）"),
             );
+        } else {
+            for (idx, proj) in self.scanned_projects.iter().enumerate() {
+                let active = selected_name.as_deref() == Some(proj.name.as_str());
+                let is_cur = proj.name == cur_baghouse;
+                let name_clone = proj.name.clone();
+                proj_list = proj_list.child(
+                    div()
+                        .id(("pb-proj-row", idx))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(if active { rgb(0x282c34) } else { rgb(0x131519) })
+                        .border_1()
+                        .border_color(if active { rgb(0x4b5260) } else { rgb(0x24272e) })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x2a2e36)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_playback_project = Some(name_clone.clone());
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(if active {
+                                            rgb(0xf3f4f6)
+                                        } else {
+                                            rgb(0xd0d4dc)
+                                        })
+                                        .truncate()
+                                        .child(proj.name.clone()),
+                                )
+                                .child(if is_cur {
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(rgb(0x143326))
+                                        .text_xs()
+                                        .text_color(rgb(0x86efac))
+                                        .child("当前")
+                                        .into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(rgb(0x9ea4b0))
+                                .child(format!("{} 条", proj.events.len())),
+                        ),
+                );
+            }
         }
 
         let active_proj = selected_name
@@ -3053,12 +3161,20 @@ impl PulseScopeApp {
             );
         }
 
+        let pop_w = 340.0_f32;
+        let (bx, bw) = self.playback_btn_rect.get();
+        let left_x = if bw > 1.0 {
+            (bx + bw - pop_w).max(16.0)
+        } else {
+            300.0
+        };
+
         div()
             .id("playback-popover-card")
             .absolute()
             .top(px(46.0))
-            .left(px(300.0))
-            .w(px(320.0))
+            .left(px(left_x))
+            .w(px(pop_w))
             .flex()
             .flex_col()
             .gap_2()
@@ -3078,7 +3194,31 @@ impl PulseScopeApp {
                             .text_xs()
                             .font_semibold()
                             .text_color(rgb(0xe6e8ec))
-                            .child("历史录制事件"),
+                            .child(format!("除尘器项目 ({})", self.scanned_projects.len())),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x6e7582))
+                            .child("选择项目查看录制"),
+                    ),
+            )
+            .child(proj_list)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(rgb(0x282b32))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(rgb(0xe6e8ec))
+                            .child("录制事件"),
                     )
                     .child(
                         div()
@@ -3087,7 +3227,6 @@ impl PulseScopeApp {
                             .child("按时间倒序 · 点击即播"),
                     ),
             )
-            .child(proj_pills)
             .child(event_list)
             .child(
                 div()
@@ -3155,12 +3294,19 @@ impl PulseScopeApp {
             ));
         }
 
-        div()
+        let sim_pop_w = 248.0_f32;
+        let (sx, sw) = self.sim_btn_rect.get();
+        let mut sim_card = div()
             .id("sim-popover-card")
             .absolute()
             .top(px(46.0))
-            .right(px(120.0))
-            .w(px(248.0))
+            .w(px(sim_pop_w));
+        sim_card = if sw > 1.0 {
+            sim_card.left(px((sx + sw - sim_pop_w).max(16.0)))
+        } else {
+            sim_card.right(px(120.0))
+        };
+        sim_card
             .flex()
             .flex_col()
             .gap_2()
@@ -3348,18 +3494,36 @@ impl Render for PulseScopeApp {
                         .text_color(rgb(0xfde6b8))
                         .child(format!("回放中 · {}", pb_name)),
                 )
-                .child(
-                    dark_btn(
-                        "top-playback-btn",
-                        "切换事件 ⌄",
-                        if self.show_playback_popover {
-                            BtnStyle::Primary
-                        } else {
-                            BtnStyle::Normal
-                        },
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_playback_popover(cx))),
-                )
+                .child({
+                    let pb_rect = self.playback_btn_rect.clone();
+                    div()
+                        .relative()
+                        .child(
+                            canvas(
+                                move |bounds, _window, _cx| {
+                                    pb_rect.set((
+                                        f32::from(bounds.origin.x),
+                                        f32::from(bounds.size.width),
+                                    ));
+                                },
+                                |_bounds, _, _window, _cx| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(
+                            dark_btn(
+                                "top-playback-btn",
+                                "切换事件 ⌄",
+                                if self.show_playback_popover {
+                                    BtnStyle::Primary
+                                } else {
+                                    BtnStyle::Normal
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_playback_popover(cx))),
+                        )
+                })
                 .child(
                     dark_btn("top-exit-playback", "退出回放", BtnStyle::Danger)
                         .on_click(cx.listener(|this, _, _, cx| this.stop_playback(cx))),
@@ -3514,22 +3678,42 @@ impl Render for PulseScopeApp {
                     );
             }
 
+            let pb_rect = self.playback_btn_rect.clone();
             center_zone = center_zone.child(
-                dark_btn(
-                    "top-playback-btn",
-                    "▶ 回放 ⌄",
-                    if self.show_playback_popover {
-                        BtnStyle::Primary
-                    } else {
-                        BtnStyle::Normal
-                    },
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_playback_popover(cx))),
+                div()
+                    .relative()
+                    .child(
+                        canvas(
+                            move |bounds, _window, _cx| {
+                                pb_rect.set((
+                                    f32::from(bounds.origin.x),
+                                    f32::from(bounds.size.width),
+                                ));
+                            },
+                            |_bounds, _, _window, _cx| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
+                        dark_btn(
+                            "top-playback-btn",
+                            "▶ 回放 ⌄",
+                            if self.show_playback_popover {
+                                BtnStyle::Primary
+                            } else {
+                                BtnStyle::Normal
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_playback_popover(cx))),
+                    ),
             );
         }
 
         // 右区：模拟输出硬开关 + 端口配置，以及右侧「寄存器·流水」抽屉开关
+        let sim_rect = self.sim_btn_rect.clone();
         let sim_group = div()
+            .relative()
             .flex()
             .flex_row()
             .items_center()
@@ -3541,6 +3725,19 @@ impl Render for PulseScopeApp {
                 rgb(0x333740)
             })
             .overflow_hidden()
+            .child(
+                canvas(
+                    move |bounds, _window, _cx| {
+                        sim_rect.set((
+                            f32::from(bounds.origin.x),
+                            f32::from(bounds.size.width),
+                        ));
+                    },
+                    |_bounds, _, _window, _cx| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(
                 div()
                     .id("top-sim-switch")

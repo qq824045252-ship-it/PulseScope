@@ -1024,6 +1024,30 @@ pub fn render_waveform(
     };
     controls = controls
         .child(
+            dark_btn(
+                "wave-expand",
+                if expanded { "恢复分屏" } else { "全屏波形" },
+                if expanded {
+                    BtnStyle::Primary
+                } else {
+                    BtnStyle::Normal
+                },
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.wave_expanded = !this.wave_expanded;
+                cx.notify();
+            })),
+        )
+        .child(
+            dark_btn("wave-clear", "清空", BtnStyle::Ghost).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.history.clear_wave();
+                    this.hover_sample = None;
+                    cx.notify();
+                },
+            )),
+        )
+        .child(
             div()
                 .id("wave-win")
                 .flex()
@@ -1062,30 +1086,6 @@ pub fn render_waveform(
                         .text_color(win_text_color)
                         .child(win_display),
                 ),
-        )
-        .child(
-            dark_btn(
-                "wave-expand",
-                if expanded { "恢复工况" } else { "放大波形" },
-                if expanded {
-                    BtnStyle::Primary
-                } else {
-                    BtnStyle::Normal
-                },
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.wave_expanded = !this.wave_expanded;
-                cx.notify();
-            })),
-        )
-        .child(
-            dark_btn("wave-clear", "清空", BtnStyle::Ghost).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.history.clear_wave();
-                    this.hover_sample = None;
-                    cx.notify();
-                },
-            )),
         );
 
     let mut panel = div()

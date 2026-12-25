@@ -19,6 +19,15 @@ pub struct TimingStats {
     pub pulse_interval_ms: Option<u64>,
     pub last_pulse_width_ms: Option<u64>,
     pulse_intervals: VecDeque<u64>,
+    pulse_widths: VecDeque<u64>,
+    /// 最近一次脉冲阀下降沿时刻（用于计算离线清灰 末喷→抬升沉降时间）
+    last_pulse_end_at: Option<u64>,
+    /// 离线清灰：提升阀关阀开始 → 本箱首阀喷吹上升沿延时
+    pub pre_pulse_delay_ms: Option<u64>,
+    /// 离线清灰：本箱末阀喷吹结束 → 提升阀抬升复位沉降时间
+    pub post_pulse_settle_ms: Option<u64>,
+    /// 当前离线箱是否已记录首喷延时
+    chamber_first_pulse_recorded: BTreeSet<u16>,
 
     prev_poppet_states: BTreeMap<u16, PoppetState>,
     prev_online_states: BTreeMap<u16, bool>,
@@ -48,6 +57,11 @@ impl Default for TimingStats {
             pulse_interval_ms: None,
             last_pulse_width_ms: None,
             pulse_intervals: VecDeque::with_capacity(32),
+            pulse_widths: VecDeque::with_capacity(32),
+            last_pulse_end_at: None,
+            pre_pulse_delay_ms: None,
+            post_pulse_settle_ms: None,
+            chamber_first_pulse_recorded: BTreeSet::new(),
             prev_poppet_states: BTreeMap::new(),
             prev_online_states: BTreeMap::new(),
             chamber_down_starts: BTreeMap::new(),
@@ -77,6 +91,14 @@ impl TimingStats {
         }
         let sum: u64 = self.pulse_intervals.iter().copied().sum();
         Some(sum / self.pulse_intervals.len() as u64)
+    }
+
+    pub fn avg_pulse_width_ms(&self) -> Option<u64> {
+        if self.pulse_widths.is_empty() {
+            return None;
+        }
+        let sum: u64 = self.pulse_widths.iter().copied().sum();
+        Some(sum / self.pulse_widths.len() as u64)
     }
 
     pub fn avg_chamber_cycle_ms(&self) -> Option<u64> {
@@ -164,7 +186,12 @@ impl TimingStats {
                 let w = now_ms.saturating_sub(st);
                 if w >= 20 {
                     self.last_pulse_width_ms = Some(w);
+                    if self.pulse_widths.len() >= 30 {
+                        self.pulse_widths.pop_front();
+                    }
+                    self.pulse_widths.push_back(w);
                 }
+                self.last_pulse_end_at = Some(now_ms);
             }
         }
         let mut fresh: Vec<u16> = active_now
@@ -173,6 +200,14 @@ impl TimingStats {
             .filter(|v| !self.pulse_active.contains_key(&(gi, *v)))
             .collect();
         fresh.sort_unstable();
+        if !fresh.is_empty() && group.is_offline {
+            if let Some((ch_num, down_at)) = self.active_chamber_start {
+                if !self.chamber_first_pulse_recorded.contains(&ch_num) && now_ms >= down_at {
+                    self.pre_pulse_delay_ms = Some(now_ms.saturating_sub(down_at));
+                    self.chamber_first_pulse_recorded.insert(ch_num);
+                }
+            }
+        }
         for v in fresh {
             if let Some(prev_edge) = self.pulse_last_edge_at.get(&gi).copied() {
                 let iv = now_ms.saturating_sub(prev_edge);
@@ -220,6 +255,7 @@ impl TimingStats {
 
             if started {
                 self.chamber_down_starts.insert(ch.num, now_ms);
+                self.chamber_first_pulse_recorded.remove(&ch.num);
                 self.active_chamber_start = Some((ch.num, now_ms));
                 if self.round_start_at.is_none() {
                     self.round_start_at = Some(now_ms);
@@ -227,6 +263,7 @@ impl TimingStats {
             }
 
             if lifted {
+                self.chamber_first_pulse_recorded.remove(&ch.num);
                 if let Some(start) = self.chamber_down_starts.remove(&ch.num) {
                     let dur = now_ms.saturating_sub(start);
                     if dur >= 100 {
@@ -236,6 +273,13 @@ impl TimingStats {
                             self.chamber_cycles.pop_front();
                         }
                         self.chamber_cycles.push_back(dur);
+                    }
+                    if group.is_offline {
+                        if let Some(last_end) = self.last_pulse_end_at {
+                            if last_end >= start && now_ms >= last_end {
+                                self.post_pulse_settle_ms = Some(now_ms.saturating_sub(last_end));
+                            }
+                        }
                     }
                 }
                 if self.active_chamber_start.map(|(n, _)| n) == Some(ch.num) {
