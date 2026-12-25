@@ -4235,11 +4235,16 @@ impl Render for PulseScopeApp {
         }
 
         if self.show_project_popover || self.show_playback_popover || self.show_sim_popover {
+            // 点击遮罩空白处收起浮层；遮罩从顶栏下沿（46px）开始，不挡住顶栏按钮，
+            // 否则再次点击顶栏按钮时遮罩先关掉浮层、按钮又把浮层翻回打开，导致无法收回。
             root = root.child(
                 div()
                     .id("popover-dismiss-backdrop")
                     .absolute()
-                    .inset_0()
+                    .top(px(46.0))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
                     .bg(rgba(0x00000001))
                     .on_mouse_down(
                         MouseButton::Left,
