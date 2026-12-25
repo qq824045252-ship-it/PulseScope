@@ -663,7 +663,9 @@ fn render_unified_point_table(
         scroll = scroll.child(lane_card);
     }
 
-    // 3. 模拟量（可增删、改名、手写寄存器号 + 实时读数）
+    // 3. 模拟量（支持一键顺排填址、全选/清空、逐行 ± 微调与实时读数）
+    let all_analogs_enabled =
+        !profile.analogs.is_empty() && profile.analogs.iter().all(|a| a.enabled);
     let mut analog_card = div()
         .flex()
         .flex_col()
@@ -680,6 +682,7 @@ fn render_unified_point_table(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap_1()
                 .child(
                     div()
                         .text_xs()
@@ -688,23 +691,66 @@ fn render_unified_point_table(
                         .child("模拟量（留空忽略）"),
                 )
                 .child(
-                    dark_btn("pt-ana-add", "+ 新增", BtnStyle::Ghost).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            let next_no = this.wizard_profile.analogs.len() + 1;
-                            this.wizard_profile.analogs.push(WizardAnalogItem {
-                                name: format!("模拟量 {}", next_no),
-                                addr: String::new(),
-                                enabled: true,
-                            });
-                            this.wizard_error = None;
-                            cx.notify();
-                        },
-                    )),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            dark_btn("pt-ana-autofill", "顺排填址", BtnStyle::Primary).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.autofill_analog_addrs(cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            dark_btn(
+                                "pt-ana-toggle-all",
+                                if all_analogs_enabled { "全关" } else { "全开" },
+                                BtnStyle::Ghost,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let target = !all_analogs_enabled;
+                                for a in &mut this.wizard_profile.analogs {
+                                    a.enabled = target;
+                                }
+                                this.sync_wizard_probe(cx);
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            dark_btn("pt-ana-clear", "清空", BtnStyle::Ghost).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    for a in &mut this.wizard_profile.analogs {
+                                        a.addr.clear();
+                                    }
+                                    this.ime_marked_range = None;
+                                    this.wizard_error = None;
+                                    this.sync_wizard_probe(cx);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            dark_btn("pt-ana-add", "+ 新增", BtnStyle::Ghost).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    let next_no = this.wizard_profile.analogs.len() + 1;
+                                    this.wizard_profile.analogs.push(WizardAnalogItem {
+                                        name: format!("模拟量 {}", next_no),
+                                        addr: String::new(),
+                                        enabled: true,
+                                    });
+                                    this.wizard_error = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
                 ),
         );
 
     for (idx, item) in profile.analogs.iter().enumerate() {
         let (probe_text, probe_color) = format_live_probe(&item.addr, false, frame);
+        let addr_field = EditField::WizAnalogAddr(idx);
         analog_card = analog_card.child(
             div()
                 .flex()
@@ -734,20 +780,64 @@ fn render_unified_point_table(
                     ("pt-ana-name", idx),
                     "名称",
                     EditField::WizAnalogName(idx),
-                    86.0,
+                    72.0,
                     cx,
                 ))
                 .child(drawer_input(
                     app,
                     ("pt-ana-addr", idx),
                     "如 40010",
-                    EditField::WizAnalogAddr(idx),
-                    82.0,
+                    addr_field,
+                    74.0,
                     cx,
                 ))
                 .child(
                     div()
+                        .id(("pt-ana-dec", idx))
+                        .px_1()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(0x181a1e))
+                        .border_1()
+                        .border_color(rgb(0x2b2f38))
+                        .hover(|s| s.bg(rgb(0x22252b)))
+                        .text_xs()
+                        .text_color(rgb(0x9ea4b0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.step_register_field(addr_field, -1, cx);
+                            window.focus(&this.focus_handle, cx);
+                        }))
+                        .child("−"),
+                )
+                .child(
+                    div()
+                        .id(("pt-ana-inc", idx))
+                        .px_1()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(0x181a1e))
+                        .border_1()
+                        .border_color(rgb(0x2b2f38))
+                        .hover(|s| s.bg(rgb(0x22252b)))
+                        .text_xs()
+                        .text_color(rgb(0x9ea4b0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.step_register_field(addr_field, 1, cx);
+                            window.focus(&this.focus_handle, cx);
+                        }))
+                        .child("+"),
+                )
+                .child(
+                    div()
                         .flex_1()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(0x131519))
+                        .border_1()
+                        .border_color(rgb(0x22252b))
                         .text_xs()
                         .text_color(probe_color)
                         .overflow_hidden()
@@ -759,6 +849,7 @@ fn render_unified_point_table(
                             if idx < this.wizard_profile.analogs.len() {
                                 this.wizard_profile.analogs.remove(idx);
                                 this.editing_field = None;
+                                this.ime_marked_range = None;
                                 this.wizard_error = None;
                                 this.sync_wizard_probe(cx);
                                 cx.notify();

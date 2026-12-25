@@ -675,7 +675,14 @@ impl PulseScopeApp {
                     && !self.show_conn_modal
                     && !self.show_wizard_modal
                 {
-                    let next = self.next_drawer_config_field(field);
+                    let next = match field {
+                        EditField::WizAnalogAddr(i)
+                            if i + 1 < self.wizard_profile.analogs.len() =>
+                        {
+                            EditField::WizAnalogAddr(i + 1)
+                        }
+                        _ => self.next_drawer_config_field(field),
+                    };
                     self.editing_field = Some(next);
                     cx.notify();
                     return;
@@ -744,11 +751,51 @@ impl PulseScopeApp {
         if field == EditField::WaveWindow {
             self.apply_wave_window_input(cx);
         } else {
+            if let EditField::WizAnalogAddr(idx) = field {
+                if let Some(a) = self.wizard_profile.analogs.get_mut(idx) {
+                    if !a.addr.trim().is_empty() {
+                        a.enabled = true;
+                    }
+                }
+            }
             self.wizard_error = None;
             if self.is_config_editor_active() {
                 self.sync_wizard_probe(cx);
             }
         }
+    }
+
+    /// 模拟量一键顺排填址：以首个已填模拟量地址为起址（均空则默认 40001），
+    /// 对已启用行顺次填入 +0/+1/+2...（若全部未启用则先全部启用再顺排）。
+    pub(crate) fn autofill_analog_addrs(&mut self, cx: &mut Context<Self>) {
+        let base_addr = self
+            .wizard_profile
+            .analogs
+            .iter()
+            .find_map(|a| {
+                let s = a.addr.trim();
+                if s.is_empty() { None } else { Some(s.to_string()) }
+            })
+            .unwrap_or_else(|| "40001".to_string());
+        let any_enabled = self.wizard_profile.analogs.iter().any(|a| a.enabled);
+        let mut step = 0i32;
+        for a in &mut self.wizard_profile.analogs {
+            if !any_enabled {
+                a.enabled = true;
+            }
+            if a.enabled {
+                a.addr = if step == 0 {
+                    base_addr.clone()
+                } else {
+                    step_register_addr_str(&base_addr, step)
+                };
+                step += 1;
+            }
+        }
+        self.ime_marked_range = None;
+        self.wizard_error = None;
+        self.sync_wizard_probe(cx);
+        cx.notify();
     }
 
     fn clear_active_field(&mut self, field: EditField, cx: &mut Context<Self>) {
