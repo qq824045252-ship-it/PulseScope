@@ -86,6 +86,7 @@ fn render_wiz_input(
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, window, cx| {
             this.editing_field = Some(field);
+            this.ime_marked_range = None;
             window.focus(&this.focus_handle, cx);
             cx.notify();
         }))

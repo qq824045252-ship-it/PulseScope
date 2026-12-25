@@ -192,6 +192,8 @@ pub fn icon_btn(
 pub struct PulseScopeApp {
     pub focus_handle: FocusHandle,
     pub editing_field: Option<EditField>,
+    /// 原生系统输入法（IME 中文拼写）未上屏预编辑区 UTF-8 字节范围
+    pub ime_marked_range: Option<std::ops::Range<usize>>,
     pub table: BmsPointTable,
     pub view_idx: usize,
     pub source: SourceConfig,
@@ -460,6 +462,7 @@ impl PulseScopeApp {
         let mut app = Self {
             focus_handle: cx.focus_handle(),
             editing_field: None,
+            ime_marked_range: None,
             table,
             view_idx: 0,
             source: SourceConfig::Disconnected,
@@ -598,6 +601,7 @@ impl PulseScopeApp {
                     self.wave_window_input = self.wave_period_secs.to_string();
                 }
                 self.editing_field = None;
+                self.ime_marked_range = None;
             } else if self.show_project_popover
                 || self.show_playback_popover
                 || self.show_sim_popover
@@ -638,22 +642,50 @@ impl PulseScopeApp {
             }
             return;
         };
-        if ev.keystroke.modifiers.control
-            || ev.keystroke.modifiers.alt
-            || ev.keystroke.modifiers.platform
-        {
+        if ev.keystroke.modifiers.alt {
+            return;
+        }
+        if ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform {
+            match ev.keystroke.key.as_str() {
+                "v" => {
+                    if let Some(item) = cx.read_from_clipboard() {
+                        if let Some(text) = item.text() {
+                            self.apply_text_insert_for_field(field, &text, cx);
+                        }
+                    }
+                }
+                "backspace" => {
+                    self.clear_active_field(field, cx);
+                }
+                _ => {}
+            }
             return;
         }
         match ev.keystroke.key.as_str() {
             "enter" => {
+                self.ime_marked_range = None;
                 if field == EditField::WaveWindow {
                     self.finish_wave_window_edit(cx);
+                    self.editing_field = None;
+                    cx.notify();
+                    return;
+                }
+                if self.show_drawer
+                    && self.right_tab == RightTab::PointTable
+                    && !self.show_conn_modal
+                    && !self.show_wizard_modal
+                {
+                    let next = self.next_drawer_config_field(field);
+                    self.editing_field = Some(next);
+                    cx.notify();
+                    return;
                 }
                 self.editing_field = None;
                 cx.notify();
                 return;
             }
             "tab" => {
+                self.ime_marked_range = None;
                 if field == EditField::WaveWindow {
                     self.finish_wave_window_edit(cx);
                     self.editing_field = None;
@@ -682,77 +714,94 @@ impl PulseScopeApp {
                 return;
             }
             "backspace" => {
+                self.ime_marked_range = None;
                 if let Some(target) = self.field_mut(field) {
                     target.pop();
                 }
-                if field == EditField::WaveWindow {
-                    self.apply_wave_window_input(cx);
-                } else {
-                    self.wizard_error = None;
-                    if self.is_config_editor_active() {
-                        self.sync_wizard_probe(cx);
-                    }
-                }
+                self.after_field_edited(field, cx);
                 cx.notify();
+                return;
+            }
+            "delete" => {
+                self.clear_active_field(field, cx);
+                return;
+            }
+            "up" if is_register_addr_field(field) => {
+                self.step_register_field(field, 1, cx);
+                return;
+            }
+            "down" if is_register_addr_field(field) => {
+                self.step_register_field(field, -1, cx);
                 return;
             }
             _ => {}
         }
-        if let Some(ch_str) = ev.keystroke.key_char.as_deref() {
-            let is_text_name = matches!(
-                field,
-                EditField::WizBaghouseName | EditField::WizLaneName(_) | EditField::WizAnalogName(_)
-            );
-            for c in ch_str.chars() {
-                if c.is_control() || (!is_text_name && !c.is_ascii()) {
-                    continue;
-                }
-                let allowed = match field {
-                    EditField::TcpHost | EditField::SimBindAddr => {
-                        c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':'
-                    }
-                    EditField::RtuPort => {
-                        c.is_ascii_alphanumeric() || c == '/' || c == '\\' || c == '-' || c == '_' || c == '.'
-                    }
-                    EditField::WaveWindow => c.is_ascii_digit(),
-                    EditField::TcpPort
-                    | EditField::SlaveId
-                    | EditField::PollMs
-                    | EditField::TimeoutMs
-                    | EditField::WizChamberCount(_)
-                    | EditField::WizValveCount(_)
-                    | EditField::WizMismatchMs(_) => c.is_ascii_digit(),
-                    EditField::WizPoppetOnAddr(_)
-                    | EditField::WizPoppetOffAddr(_)
-                    | EditField::WizPoppetOpenAddr(_)
-                    | EditField::WizPoppetCloseAddr(_)
-                    | EditField::WizChamberAddr(_)
-                    | EditField::WizPulseAddr(_)
-                    | EditField::WizPointAddr(_, _, _)
-                    | EditField::WizAnalogAddr(_) => c.is_ascii_digit(),
-                    EditField::WizBaghouseName
-                    | EditField::WizLaneName(_)
-                    | EditField::WizAnalogName(_) => !c.is_control(),
-                };
-                if allowed {
-                    let max_len = if field == EditField::WaveWindow { 5 } else { 48 };
-                    if let Some(target) = self.field_mut(field) {
-                        if target.len() < max_len {
-                            target.push(c);
-                        }
-                    }
-                }
+        // 可打印字符与中文 IME 上屏统一由 EntityInputHandler::replace_text_in_range 接收，
+        // 避免与 KeyDownEvent::key_char 双重触发导致重复输入。
+    }
+
+    fn after_field_edited(&mut self, field: EditField, cx: &mut Context<Self>) {
+        if field == EditField::WaveWindow {
+            self.apply_wave_window_input(cx);
+        } else {
+            self.wizard_error = None;
+            if self.is_config_editor_active() {
+                self.sync_wizard_probe(cx);
             }
-            if field == EditField::WaveWindow {
-                self.apply_wave_window_input(cx);
-            } else {
-                self.wizard_error = None;
-                if self.is_config_editor_active() {
-                    self.sync_wizard_probe(cx);
-                }
-            }
-            cx.notify();
         }
+    }
+
+    fn clear_active_field(&mut self, field: EditField, cx: &mut Context<Self>) {
+        self.ime_marked_range = None;
+        if let Some(target) = self.field_mut(field) {
+            target.clear();
+        }
+        self.after_field_edited(field, cx);
+        cx.notify();
+    }
+
+    fn apply_text_insert_for_field(&mut self, field: EditField, text: &str, cx: &mut Context<Self>) {
+        let filtered = filter_text_for_field(field, text);
+        if filtered.is_empty() {
+            return;
+        }
+        self.ime_marked_range = None;
+        let max_chars = max_chars_for_field(field);
+        if let Some(target) = self.field_mut(field) {
+            target.push_str(&filtered);
+            truncate_to_max_chars(target, max_chars);
+        }
+        self.after_field_edited(field, cx);
+        cx.notify();
+    }
+
+    /// 步进寄存器地址（支持纯字址如 40020 -> 40021，以及位址进位如 40020:15 -> 40021:0）。
+    pub(crate) fn step_register_field(
+        &mut self,
+        field: EditField,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked_range = None;
+        let seed_override = match field {
+            EditField::WizPointAddr(lane_idx, slot_kind, idx) => self
+                .wizard_profile
+                .lanes
+                .get(lane_idx)
+                .map(|l| l.effective_point_addr(slot_kind, idx)),
+            _ => None,
+        };
+        if let Some(target) = self.field_mut(field) {
+            let base = if target.trim().is_empty() {
+                seed_override.as_deref().unwrap_or("")
+            } else {
+                target.as_str()
+            };
+            *target = step_register_addr_str(base, delta);
+        }
+        self.editing_field = Some(field);
+        self.after_field_edited(field, cx);
+        cx.notify();
     }
 
     fn next_field(&self, cur: EditField) -> EditField {
@@ -794,35 +843,54 @@ impl PulseScopeApp {
         }
     }
 
-    /// 点表抽屉「当前配置」内按 Tab 的焦点顺序：按当前定型架构可见的字段依次切换。
+    /// 点表抽屉「当前配置」内按 Tab / Enter 的焦点顺序：含已展开的逐点地址行。
     fn next_drawer_config_field(&self, cur: EditField) -> EditField {
         let lane_count = self.wizard_profile.lanes.len();
         let lane_idx = self.wizard_lane_idx.min(lane_count.saturating_sub(1));
         let mut order: Vec<EditField> = Vec::new();
+        let push_expanded_points = |order: &mut Vec<EditField>, slot: PointSlotKind, count: u16| {
+            if self.expanded_slots.contains(&(lane_idx, slot)) {
+                for idx in 1..=count {
+                    order.push(EditField::WizPointAddr(lane_idx, slot, idx));
+                }
+            }
+        };
         if let Some(lane) = self.wizard_profile.lanes.get(lane_idx) {
+            let n_ch = lane.chamber_count.trim().parse::<u16>().unwrap_or(12).clamp(1, 64);
+            let n_vl = lane.valve_count.trim().parse::<u16>().unwrap_or(13).clamp(1, 64);
             order.push(EditField::WizChamberCount(lane_idx));
             order.push(EditField::WizValveCount(lane_idx));
             match lane.mode {
                 crate::wizard::CleaningMode::Offline => {
                     order.push(EditField::WizPoppetOnAddr(lane_idx));
+                    push_expanded_points(&mut order, PointSlotKind::PoppetOn, n_ch);
                     if lane.poppet_action_kind == crate::wizard::PoppetActionKind::DualBit {
                         order.push(EditField::WizPoppetOffAddr(lane_idx));
+                        push_expanded_points(&mut order, PointSlotKind::PoppetOff, n_ch);
                     }
                     if lane.poppet_status_kind == crate::wizard::PoppetStatusKind::DualLimit {
                         order.push(EditField::WizPoppetOpenAddr(lane_idx));
+                        push_expanded_points(&mut order, PointSlotKind::PoppetOpen, n_ch);
                     }
                     if lane.poppet_status_kind != crate::wizard::PoppetStatusKind::None {
                         order.push(EditField::WizPoppetCloseAddr(lane_idx));
+                        push_expanded_points(&mut order, PointSlotKind::PoppetClose, n_ch);
                         order.push(EditField::WizMismatchMs(lane_idx));
                     }
                 }
                 crate::wizard::CleaningMode::Online => {
                     if lane.chamber_kind != crate::wizard::ChamberSignalKind::None {
                         order.push(EditField::WizChamberAddr(lane_idx));
+                        if lane.chamber_kind == crate::wizard::ChamberSignalKind::Bitmap {
+                            push_expanded_points(&mut order, PointSlotKind::Chamber, n_ch);
+                        }
                     }
                 }
             }
             order.push(EditField::WizPulseAddr(lane_idx));
+            if lane.pulse_kind == crate::wizard::PulseSignalKind::SharedBitmap {
+                push_expanded_points(&mut order, PointSlotKind::Pulse, n_vl);
+            }
         }
         for i in 0..self.wizard_profile.analogs.len() {
             order.push(EditField::WizAnalogName(i));
@@ -3395,7 +3463,10 @@ impl PulseScopeApp {
 
 
 impl Render for PulseScopeApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.editing_field.is_some() && !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+        }
         let is_active = self.source.is_connected_target();
         let is_playback = self.is_playback();
         let preview_table = (self.table.is_empty() && self.wizard_structure_locked)
@@ -3865,6 +3936,9 @@ impl Render for PulseScopeApp {
         ));
 
         let root_seek_rect = self.seek_bar_x_w.clone();
+        let ime_focus = self.focus_handle.clone();
+        let ime_entity = cx.entity();
+        let ime_active = self.editing_field.is_some();
         let mut root = div()
             .relative()
             .track_focus(&self.focus_handle)
@@ -3920,6 +3994,22 @@ impl Render for PulseScopeApp {
             .overflow_hidden()
             .bg(rgb(0x111214))
             .text_color(rgb(0xe6e8ec))
+            .child(
+                canvas(
+                    |_bounds, _window, _cx| {},
+                    move |bounds, _, window, cx| {
+                        if ime_active && ime_focus.is_focused(window) {
+                            window.handle_input(
+                                &ime_focus,
+                                ElementInputHandler::new(bounds, ime_entity.clone()),
+                                cx,
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(top_bar);
 
         if is_playback {
@@ -3992,9 +4082,265 @@ impl Render for PulseScopeApp {
     }
 }
 
+fn is_register_addr_field(field: EditField) -> bool {
+    matches!(
+        field,
+        EditField::WizPoppetOnAddr(_)
+            | EditField::WizPoppetOffAddr(_)
+            | EditField::WizPoppetOpenAddr(_)
+            | EditField::WizPoppetCloseAddr(_)
+            | EditField::WizChamberAddr(_)
+            | EditField::WizPulseAddr(_)
+            | EditField::WizPointAddr(_, _, _)
+            | EditField::WizAnalogAddr(_)
+    )
+}
+
+fn max_chars_for_field(field: EditField) -> usize {
+    match field {
+        EditField::WaveWindow => 5,
+        EditField::WizBaghouseName | EditField::WizLaneName(_) | EditField::WizAnalogName(_) => 64,
+        f if is_register_addr_field(f) => 12,
+        _ => 48,
+    }
+}
+
+fn truncate_to_max_chars(s: &mut String, max_chars: usize) {
+    if let Some((byte_idx, _)) = s.char_indices().nth(max_chars) {
+        s.truncate(byte_idx);
+    }
+}
+
+fn filter_text_for_field(field: EditField, raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let c = match field {
+            EditField::TcpHost | EditField::SimBindAddr => {
+                if ch == '：' { ':' } else { ch }
+            }
+            f if is_register_addr_field(f) => match ch {
+                '：' => ':',
+                '。' => '.',
+                _ => ch,
+            },
+            _ => ch,
+        };
+        let allowed = match field {
+            EditField::TcpHost | EditField::SimBindAddr => {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')
+            }
+            EditField::RtuPort => {
+                c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '-' | '_' | '.')
+            }
+            EditField::WaveWindow
+            | EditField::TcpPort
+            | EditField::SlaveId
+            | EditField::PollMs
+            | EditField::TimeoutMs
+            | EditField::WizChamberCount(_)
+            | EditField::WizValveCount(_)
+            | EditField::WizMismatchMs(_) => c.is_ascii_digit(),
+            f if is_register_addr_field(f) => c.is_ascii_digit() || matches!(c, ':' | '.'),
+            EditField::WizBaghouseName | EditField::WizLaneName(_) | EditField::WizAnalogName(_) => {
+                !c.is_control()
+            }
+            _ => false,
+        };
+        if allowed {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn step_register_addr_str(raw: &str, delta: i32) -> String {
+    let norm = raw.trim().replace('：', ":").replace('.', ":");
+    if norm.is_empty() {
+        return "40001".to_string();
+    }
+    if let Some((word_s, bit_s)) = norm.split_once(':') {
+        let word = word_s.trim().parse::<i32>().unwrap_or(40001).clamp(1, 65535);
+        let bit = bit_s.trim().parse::<i32>().unwrap_or(0).clamp(0, 15);
+        let total = word.saturating_mul(16).saturating_add(bit).saturating_add(delta);
+        if total < 16 {
+            return "1:0".to_string();
+        }
+        let next_word = total.div_euclid(16).clamp(1, 65535);
+        let next_bit = total.rem_euclid(16);
+        format!("{}:{}", next_word, next_bit)
+    } else {
+        let word = norm.parse::<i32>().unwrap_or(40001);
+        let next_word = word.saturating_add(delta).clamp(1, 65535);
+        next_word.to_string()
+    }
+}
+
+fn utf16_to_utf8_offset(s: &str, utf16_offset: usize) -> usize {
+    let mut utf16_count = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if utf16_count >= utf16_offset {
+            return byte_idx;
+        }
+        utf16_count += ch.len_utf16();
+    }
+    s.len()
+}
+
+fn utf8_to_utf16_offset(s: &str, utf8_offset: usize) -> usize {
+    let clamped = utf8_offset.min(s.len());
+    s[..clamped].encode_utf16().count()
+}
+
+impl EntityInputHandler for PulseScopeApp {
+    fn text_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        actual_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let field = self.editing_field?;
+        let text = self.field_value(field)?;
+        let start = utf16_to_utf8_offset(text, range_utf16.start);
+        let end = utf16_to_utf8_offset(text, range_utf16.end).max(start);
+        *actual_range = Some(utf8_to_utf16_offset(text, start)..utf8_to_utf16_offset(text, end));
+        Some(text[start..end].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let field = self.editing_field?;
+        let text = self.field_value(field)?;
+        let end_utf16 = text.encode_utf16().count();
+        Some(UTF16Selection {
+            range: end_utf16..end_utf16,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        let field = self.editing_field?;
+        let text = self.field_value(field)?;
+        let total = text.encode_utf16().count();
+        self.ime_marked_range
+            .clone()
+            .map(|r| r.start.min(total)..r.end.min(total))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.ime_marked_range = None;
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.editing_field else {
+            return;
+        };
+        let filtered = filter_text_for_field(field, new_text);
+        let replace_range = range_utf16.or_else(|| self.ime_marked_range.take());
+        self.ime_marked_range = None;
+        if filtered.is_empty() && replace_range.is_none() {
+            return;
+        }
+        let max_chars = max_chars_for_field(field);
+        if let Some(target) = self.field_mut(field) {
+            if let Some(r) = replace_range {
+                let start = utf16_to_utf8_offset(target, r.start);
+                let end = utf16_to_utf8_offset(target, r.end).max(start);
+                target.replace_range(start..end, &filtered);
+            } else {
+                target.push_str(&filtered);
+            }
+            truncate_to_max_chars(target, max_chars);
+        }
+        self.after_field_edited(field, cx);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _new_selected_range_utf16: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.editing_field else {
+            return;
+        };
+        let filtered = filter_text_for_field(field, new_text);
+        let replace_range = range_utf16.or_else(|| self.ime_marked_range.take());
+        let max_chars = max_chars_for_field(field);
+        let mut next_marked = None;
+        if let Some(target) = self.field_mut(field) {
+            let (start, end) = if let Some(r) = replace_range {
+                let s = utf16_to_utf8_offset(target, r.start);
+                let e = utf16_to_utf8_offset(target, r.end).max(s);
+                (s, e)
+            } else {
+                (target.len(), target.len())
+            };
+            let start_utf16 = utf8_to_utf16_offset(target, start);
+            target.replace_range(start..end, &filtered);
+            truncate_to_max_chars(target, max_chars);
+            if !filtered.is_empty() {
+                let total_utf16 = target.encode_utf16().count();
+                let end_utf16 = (start_utf16 + filtered.encode_utf16().count()).min(total_utf16);
+                if start_utf16 < end_utf16 {
+                    next_marked = Some(start_utf16..end_utf16);
+                }
+            }
+        }
+        self.ime_marked_range = next_marked;
+        self.after_field_edited(field, cx);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(Bounds::new(
+            point(bounds.origin.x + px(120.0), bounds.origin.y + px(120.0)),
+            size(px(2.0), px(22.0)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_wave_period_secs;
+    use super::{
+        EditField, filter_text_for_field, parse_wave_period_secs, step_register_addr_str,
+        truncate_to_max_chars, utf16_to_utf8_offset, utf8_to_utf16_offset,
+    };
     use crate::history::HistoryRing;
 
     #[test]
@@ -4017,5 +4363,36 @@ mod tests {
         assert_eq!(ring.max_frames, 2000);
         ring.ensure_frame_capacity(60);
         assert_eq!(ring.max_frames, 2000, "缩小窗口不应丢弃已扩容的采样容量");
+    }
+
+    #[test]
+    fn test_chinese_and_register_addr_input_filters() {
+        assert_eq!(
+            filter_text_for_field(EditField::WizBaghouseName, "3号高炉出铁场除尘器"),
+            "3号高炉出铁场除尘器"
+        );
+        assert_eq!(
+            filter_text_for_field(EditField::WizPulseAddr(0), "40020：5"),
+            "40020:5"
+        );
+        assert_eq!(
+            filter_text_for_field(EditField::WizPulseAddr(0), "40020.12abc"),
+            "40020.12"
+        );
+        let mut s = "中文除尘器名称".to_string();
+        truncate_to_max_chars(&mut s, 4);
+        assert_eq!(s, "中文除尘");
+        let u16_off = utf8_to_utf16_offset("3号高炉", "3号".len());
+        assert_eq!(utf16_to_utf8_offset("3号高炉", u16_off), "3号".len());
+    }
+
+    #[test]
+    fn test_step_register_addr_word_and_bit_carry() {
+        assert_eq!(step_register_addr_str("", 1), "40001");
+        assert_eq!(step_register_addr_str("40020", 1), "40021");
+        assert_eq!(step_register_addr_str("40020", -1), "40019");
+        assert_eq!(step_register_addr_str("40020:15", 1), "40021:0");
+        assert_eq!(step_register_addr_str("40021:0", -1), "40020:15");
+        assert_eq!(step_register_addr_str("40020：3", 1), "40020:4");
     }
 }

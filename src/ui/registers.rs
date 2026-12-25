@@ -487,6 +487,18 @@ fn render_unified_point_table(
                     } else {
                         div().into_any_element()
                     }),
+            )
+            .child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(rgb(0x131519))
+                    .border_1()
+                    .border_color(rgb(0x22252b))
+                    .text_xs()
+                    .text_color(rgb(0x7c8390))
+                    .child("支持字址(40020)或位址(40020:0) · ↑↓/±微调 · Enter下一项 · Del清空 · Ctrl+V粘贴"),
             );
 
         match lane.mode {
@@ -499,7 +511,7 @@ fn render_unified_point_table(
                     "提升阀得电",
                     "箱",
                     n_ch,
-                    "待填",
+                    "如 40020",
                     EditField::WizPoppetOnAddr(lane_idx),
                     frame,
                     cx,
@@ -513,7 +525,7 @@ fn render_unified_point_table(
                         "提升阀失电",
                         "箱",
                         n_ch,
-                        "待填",
+                        "如 40021",
                         EditField::WizPoppetOffAddr(lane_idx),
                         frame,
                         cx,
@@ -528,7 +540,7 @@ fn render_unified_point_table(
                         "开到位限位",
                         "箱",
                         n_ch,
-                        "待填",
+                        "如 40023",
                         EditField::WizPoppetOpenAddr(lane_idx),
                         frame,
                         cx,
@@ -543,7 +555,7 @@ fn render_unified_point_table(
                         "关到位限位",
                         "箱",
                         n_ch,
-                        "待填",
+                        "如 40024",
                         EditField::WizPoppetCloseAddr(lane_idx),
                         frame,
                         cx,
@@ -580,7 +592,7 @@ fn render_unified_point_table(
                         app,
                         "箱体号 Int",
                         ("pt-ch-addr", lane_idx),
-                        "待填",
+                        "如 40020",
                         EditField::WizChamberAddr(lane_idx),
                         &lane.chamber_addr,
                         frame,
@@ -596,7 +608,7 @@ fn render_unified_point_table(
                         "箱体号 Bool",
                         "箱",
                         n_ch,
-                        "待填",
+                        "如 40020",
                         EditField::WizChamberAddr(lane_idx),
                         frame,
                         cx,
@@ -612,7 +624,7 @@ fn render_unified_point_table(
                     app,
                     "脉冲阀 Int",
                     ("pt-pulse-addr", lane_idx),
-                    "待填",
+                    "如 40028",
                     EditField::WizPulseAddr(lane_idx),
                     &lane.pulse_addr,
                     frame,
@@ -628,7 +640,7 @@ fn render_unified_point_table(
                     "脉冲阀 Bool",
                     "阀",
                     n_vl,
-                    "待填",
+                    "如 40028",
                     EditField::WizPulseAddr(lane_idx),
                     frame,
                     cx,
@@ -639,7 +651,7 @@ fn render_unified_point_table(
                     app,
                     "脉冲矩阵起址",
                     ("pt-pulse-addr", lane_idx),
-                    "待填",
+                    "如 40028",
                     EditField::WizPulseAddr(lane_idx),
                     &lane.pulse_addr,
                     frame,
@@ -728,9 +740,9 @@ fn render_unified_point_table(
                 .child(drawer_input(
                     app,
                     ("pt-ana-addr", idx),
-                    "待填",
+                    "如 40010",
                     EditField::WizAnalogAddr(idx),
-                    72.0,
+                    82.0,
                     cx,
                 ))
                 .child(
@@ -1029,16 +1041,54 @@ fn render_bitmap_slot_group(
                     ("pt-slot-start", lane_idx * 10 + slot_code),
                     placeholder,
                     start_field,
-                    78.0,
+                    86.0,
                     cx,
                 ))
+                .child(
+                    div()
+                        .id(("pt-slot-dec", lane_idx * 10 + slot_code))
+                        .px_1()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(0x181a1e))
+                        .border_1()
+                        .border_color(rgb(0x2b2f38))
+                        .hover(|s| s.bg(rgb(0x22252b)))
+                        .text_xs()
+                        .text_color(rgb(0x9ea4b0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.step_register_field(start_field, -1, cx);
+                            window.focus(&this.focus_handle, cx);
+                        }))
+                        .child("−"),
+                )
+                .child(
+                    div()
+                        .id(("pt-slot-inc", lane_idx * 10 + slot_code))
+                        .px_1()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(0x181a1e))
+                        .border_1()
+                        .border_color(rgb(0x2b2f38))
+                        .hover(|s| s.bg(rgb(0x22252b)))
+                        .text_xs()
+                        .text_color(rgb(0x9ea4b0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.step_register_field(start_field, 1, cx);
+                            window.focus(&this.focus_handle, cx);
+                        }))
+                        .child("+"),
+                )
                 .child(
                     div()
                         .flex_1()
                         .px_1p5()
                         .py_0p5()
                         .rounded_sm()
-                        .bg(rgb(0x090d16))
+                        .bg(rgb(0x131519))
                         .border_1()
                         .border_color(rgb(0x22252b))
                         .text_xs()
@@ -1129,7 +1179,7 @@ fn render_bitmap_slot_group(
                 let raw = overrides.get(&idx).map(|s| s.as_str()).unwrap_or("");
                 format!("{}|", raw)
             } else if eff_addr.is_empty() {
-                placeholder.to_string()
+                "40020:0".to_string()
             } else {
                 eff_addr.clone()
             };
@@ -1187,6 +1237,7 @@ fn render_bitmap_slot_group(
                                         .or_insert_with(|| seed_addr.clone());
                                 }
                                 this.editing_field = Some(field);
+                                this.ime_marked_range = None;
                                 window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }))
@@ -1233,14 +1284,52 @@ fn drawer_int_addr_row(
                 .text_color(rgb(0x9ea4b0))
                 .child(label),
         )
-        .child(drawer_input(app, id, placeholder, field, 78.0, cx))
+        .child(drawer_input(app, id, placeholder, field, 86.0, cx))
+        .child(
+            div()
+                .id(("pt-int-dec", id.1 * 100 + id.0.len()))
+                .px_1()
+                .py_0p5()
+                .rounded_sm()
+                .bg(rgb(0x181a1e))
+                .border_1()
+                .border_color(rgb(0x2b2f38))
+                .hover(|s| s.bg(rgb(0x22252b)))
+                .text_xs()
+                .text_color(rgb(0x9ea4b0))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.step_register_field(field, -1, cx);
+                    window.focus(&this.focus_handle, cx);
+                }))
+                .child("−"),
+        )
+        .child(
+            div()
+                .id(("pt-int-inc", id.1 * 100 + id.0.len()))
+                .px_1()
+                .py_0p5()
+                .rounded_sm()
+                .bg(rgb(0x181a1e))
+                .border_1()
+                .border_color(rgb(0x2b2f38))
+                .hover(|s| s.bg(rgb(0x22252b)))
+                .text_xs()
+                .text_color(rgb(0x9ea4b0))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.step_register_field(field, 1, cx);
+                    window.focus(&this.focus_handle, cx);
+                }))
+                .child("+"),
+        )
         .child(
             div()
                 .flex_1()
                 .px_1p5()
                 .py_0p5()
                 .rounded_sm()
-                .bg(rgb(0x090d16))
+                .bg(rgb(0x131519))
                 .border_1()
                 .border_color(rgb(0x22252b))
                 .text_xs()
@@ -1287,6 +1376,7 @@ fn drawer_input(
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, window, cx| {
             this.editing_field = Some(field);
+            this.ime_marked_range = None;
             window.focus(&this.focus_handle, cx);
             cx.notify();
         }))
